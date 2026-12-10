@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  appCheckMode, bucketOf, bucketTake, cleanDisplayName, INVITE_TTL_MS, inviteId, inviteLive, RATE_LIMITS, rateTake, searchPrefix, tombstoneBlocks, USERNAME_COOLDOWN_MS, deletedAccountBlocks, DELETED_ACCOUNT_TTL_MS, usernameMessage, validateUsername,
+  appCheckMode, bucketOf, clientIpFrom, IP_LIMITS, ipLimitDecision, withRetry, bucketTake, cleanDisplayName, INVITE_TTL_MS, inviteId, inviteLive, RATE_LIMITS, rateTake, searchPrefix, tombstoneBlocks, USERNAME_COOLDOWN_MS, deletedAccountBlocks, DELETED_ACCOUNT_TTL_MS, usernameMessage, validateUsername,
 } from "../src/friends";
 import { invitePushMessage, invitePushText, sendInvitePush, SendResult } from "../src/push";
 
@@ -125,16 +125,52 @@ test("review: released username cooldown — 30 days for others, former owner ca
   assert.equal(tombstoneBlocks(t, "other", 1000 + 30 * day), false);
 });
 
-test("review: first-time claims are rate limited", () => {
-  assert.equal(RATE_LIMITS.claim.max, 5);
-  let stamps: number[] = [];
-  for (let i = 0; i < 5; i++) {
-    const next = rateTake(stamps, "claim", 1000 + i);
-    assert.ok(next, `claim ${i + 1} allowed`);
-    stamps = next!;
+test("L5: no per-account claim limit (it could never trigger); first claims are limited per IP", () => {
+  assert.equal((RATE_LIMITS as Record<string, unknown>).claim, undefined);
+  assert.equal(IP_LIMITS.claim.perIp, 30);
+  let ip: number | undefined;
+  for (let i = 0; i < 30; i++) {
+    const d = ipLimitDecision(ip, i, "claim");
+    assert.ok(d.ok, `claim ${i + 1} from one IP allowed`);
+    ip = d.ok ? d.ipNext : ip;
   }
-  assert.equal(rateTake(stamps, "claim", 2000), null, "6th claim in 24 h rejected");
-  assert.ok(rateTake(stamps, "claim", 1000 + 25 * 60 * 60_000), "allowed after the window");
+  assert.deepEqual(ipLimitDecision(ip, 30, "claim"), { ok: false, scope: "ip" }, "31st first claim from one IP in the hour rejected");
+});
+
+test("M1b: client IP is the rightmost X-Forwarded-For hop; spoofed leftmost entries are ignored", () => {
+  assert.equal(clientIpFrom("203.0.113.7"), "203.0.113.7");
+  assert.equal(clientIpFrom("1.1.1.1, 203.0.113.7"), "203.0.113.7", "client-supplied first hop ignored");
+  assert.equal(clientIpFrom("9.9.9.9, 8.8.8.8 , 203.0.113.7 "), "203.0.113.7");
+  assert.equal(clientIpFrom(["1.1.1.1", "203.0.113.7"]), "203.0.113.7", "repeated headers joined");
+  assert.equal(clientIpFrom("1.1.1.1, 203.0.113.7"), clientIpFrom("2.2.2.2, 203.0.113.7"), "changing the spoofed hop keeps the same bucket");
+  assert.equal(clientIpFrom(undefined, "198.51.100.2"), "198.51.100.2", "falls back to req.ip");
+  assert.equal(clientIpFrom(" , ", undefined, "10.0.0.1"), "10.0.0.1", "then the socket");
+  assert.equal(clientIpFrom(undefined), "unknown");
+});
+
+test("N1: per-IP checked first; global is soft (log) then hard (reject)", () => {
+  const { perIp, globalSoft, globalHard } = IP_LIMITS.search;
+  assert.ok(globalHard >= 10 * globalSoft);
+  assert.deepEqual(ipLimitDecision(perIp, globalHard, "search"), { ok: false, scope: "ip" }, "IP-rejected call reported per IP, global not charged");
+  assert.deepEqual(ipLimitDecision(0, globalSoft - 1, "search"), { ok: true, ipNext: 1, gNext: globalSoft, crossedSoft: false });
+  assert.deepEqual(ipLimitDecision(0, globalSoft, "search"), { ok: true, ipNext: 1, gNext: globalSoft + 1, crossedSoft: true }, "soft cap: allowed, flagged once");
+  const after = ipLimitDecision(0, globalSoft + 1, "search");
+  assert.ok(after.ok && !after.crossedSoft, "only the crossing call is flagged");
+  assert.deepEqual(ipLimitDecision(0, globalHard, "search"), { ok: false, scope: "global" }, "hard cap rejects");
+});
+
+test("withRetry: one retry with backoff, then gives up with the last error", async () => {
+  const sleeps: number[] = [];
+  const sleep = async (ms: number) => { sleeps.push(ms); };
+  let n = 0;
+  assert.equal(await withRetry(async () => { if (++n < 2) throw new Error("flaky"); return "ok"; }, 2, 500, sleep), "ok");
+  assert.equal(n, 2);
+  assert.deepEqual(sleeps, [500]);
+  n = 0;
+  await assert.rejects(withRetry(async () => { n++; throw new Error(`fail ${n}`); }, 2, 500, sleep), /fail 2/);
+  assert.equal(n, 2, "exactly one retry");
+  n = 0;
+  assert.equal(await withRetry(async () => ++n, 2, 500, sleep), 1, "no retry on success");
 });
 
 test("review: App Check mode defaults to monitor", () => {

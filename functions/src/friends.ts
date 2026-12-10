@@ -82,25 +82,78 @@ export function cleanDisplayName(raw: unknown): string {
   return typeof raw === "string" ? raw.trim().replace(/\s+/g, " ").slice(0, 20) : "";
 }
 
-export type RateKind = "request" | "invite" | "search" | "rename" | "claim";
+// No per-account "claim" kind: an account makes exactly one first claim (later
+// changes are renames), so a per-account limit could never trigger (Tester L5).
+// First claims are limited per IP instead (IP_LIMITS.claim).
+export type RateKind = "request" | "invite" | "search" | "rename";
 export const RATE_LIMITS: Record<RateKind, { max: number; windowMs: number }> = {
   request: { max: 20, windowMs: 60 * 60_000 },
   invite: { max: 30, windowMs: 60 * 60_000 },
   search: { max: 60, windowMs: 10 * 60_000 },
   rename: { max: 5, windowMs: 24 * 60 * 60_000 },
-  claim: { max: 5, windowMs: 24 * 60 * 60_000 }, // first-time username claims per account
 };
 
 /**
- * Scripted anonymous accounts can mint unlimited uids, so search and friend
- * requests also have per-IP and global fixed-window buckets (ipRateLimits/*).
- * Per-IP is generous because mobile carriers share IPs (CGNAT).
+ * Scripted anonymous accounts can mint unlimited uids, so search, friend
+ * requests and first-time username claims also have per-IP and global
+ * fixed-window buckets (ipRateLimits/*). Per-IP is generous because mobile
+ * carriers share IPs (CGNAT).
+ *
+ * The global bucket is soft/hard (Tester N1): above `globalSoft` calls are
+ * still allowed but logged (FRIENDS_GLOBAL_SOFT_CAP) so one script can't lock
+ * everyone out of search; only `globalHard` (10x) rejects. The per-IP check
+ * runs first, and a call rejected per-IP never counts against the global bucket.
  */
-export type IpKind = "search" | "request";
-export const IP_LIMITS: Record<IpKind, { perIp: number; global: number; windowMs: number }> = {
-  search: { perIp: 300, global: 20_000, windowMs: 10 * 60_000 },
-  request: { perIp: 100, global: 5_000, windowMs: 60 * 60_000 },
+export type IpKind = "search" | "request" | "claim";
+export const IP_LIMITS: Record<IpKind, { perIp: number; globalSoft: number; globalHard: number; windowMs: number }> = {
+  search: { perIp: 300, globalSoft: 20_000, globalHard: 200_000, windowMs: 10 * 60_000 },
+  request: { perIp: 100, globalSoft: 5_000, globalHard: 50_000, windowMs: 60 * 60_000 },
+  claim: { perIp: 30, globalSoft: 2_000, globalHard: 20_000, windowMs: 60 * 60_000 },
 };
+
+export type IpDecision =
+  | { ok: false; scope: "ip" | "global" }
+  | { ok: true; ipNext: number; gNext: number; crossedSoft: boolean };
+/**
+ * Per-IP first: if the IP bucket is full, reject without touching the global
+ * count. Otherwise the global bucket rejects only at the hard cap;
+ * `crossedSoft` is true exactly once per window (the call that passes the soft cap).
+ */
+export function ipLimitDecision(ipCount: unknown, gCount: unknown, kind: IpKind): IpDecision {
+  const { perIp, globalSoft, globalHard } = IP_LIMITS[kind];
+  const ipNext = bucketTake(ipCount, perIp);
+  if (ipNext === null) return { ok: false, scope: "ip" };
+  const gNext = bucketTake(gCount, globalHard);
+  if (gNext === null) return { ok: false, scope: "global" };
+  return { ok: true, ipNext, gNext, crossedSoft: gNext === globalSoft + 1 };
+}
+
+/**
+ * The caller's IP for per-IP limits (Tester M1b). Google's front end in front
+ * of Cloud Functions v2 / Cloud Run APPENDS the address it actually received
+ * the connection from to any X-Forwarded-For the client sent, so only the
+ * RIGHTMOST entry is trustworthy; everything to its left is client-supplied
+ * and can be spoofed to get a fresh bucket on every call. Fallbacks:
+ * Express's req.ip, then the socket address.
+ */
+export function clientIpFrom(xff: string | string[] | undefined, ip?: string, sock?: string): string {
+  const raw = Array.isArray(xff) ? xff.join(",") : xff ?? "";
+  const hops = raw.split(",").map((h) => h.trim()).filter(Boolean);
+  return hops[hops.length - 1] || ip || sock || "unknown";
+}
+
+/** Run `fn`; on failure wait `backoffMs` and try again, up to `attempts` tries total. */
+export async function withRetry<T>(
+  fn: () => Promise<T>, attempts = 2, backoffMs = 500,
+  sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)),
+): Promise<T> {
+  let last: unknown;
+  for (let i = 0; i < attempts; i++) {
+    try { return await fn(); } catch (e) { last = e; if (i < attempts - 1) await sleep(backoffMs * (i + 1)); }
+  }
+  throw last;
+}
+
 export const bucketOf = (now: number, windowMs: number) => Math.floor(now / windowMs);
 
 /** Fixed-window counter: next count, or null when the bucket is full. */

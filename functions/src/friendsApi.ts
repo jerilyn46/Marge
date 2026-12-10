@@ -18,7 +18,7 @@ import { CallableRequest, HttpsError, onCall } from "firebase-functions/v2/https
 import { logger } from "firebase-functions";
 import {
   appCheckMode, bucketOf, bucketTake, cleanDisplayName, INVITE_TTL_MS, inviteId, inviteLive, IpKind, IP_LIMITS,
-  RateKind, rateTake, Relation, SEARCH_RESULTS, SEARCH_SCAN, searchPrefix, tombstoneBlocks, USERNAME_COOLDOWN_MS,
+  RateKind, rateTake, Relation, clientIpFrom, ipLimitDecision, withRetry, SEARCH_RESULTS, SEARCH_SCAN, searchPrefix, tombstoneBlocks, USERNAME_COOLDOWN_MS,
   usernameMessage, validateUsername,
 } from "./friends";
 import { createHash } from "node:crypto";
@@ -38,6 +38,7 @@ const rateRef = (uid: string) => db().collection("rateLimits").doc(uid);
 const blockedByRef = (blocked: string, blocker: string) => userRef(blocked).collection("blockedBy").doc(blocker);
 const tombRef = (lower: string) => db().collection("usernameTombstones").doc(lower);
 const ipRateRef = (id: string) => db().collection("ipRateLimits").doc(id);
+const cleanupRef = (uid: string) => db().collection("cleanupFailures").doc(uid);
 
 /**
  * App Check for the friends callables that scripted anonymous accounts could
@@ -54,31 +55,38 @@ function checkAppCheck(req: CallableRequest, where: string) {
   if (!ok && mode === "enforce") throw new HttpsError("failed-precondition", "App verification failed");
 }
 
-/** Client IP as seen by Cloud Functions (first X-Forwarded-For hop, else socket). Hashed before storing. */
+/**
+ * Client IP for per-IP limits: the rightmost X-Forwarded-For hop (the one
+ * Google's front end appends), never the client-supplied leftmost entries.
+ * See clientIpFrom in friends.ts (Tester M1b). Hashed before storing.
+ */
 function clientIp(req: CallableRequest): string {
-  const xff = req.rawRequest?.headers?.["x-forwarded-for"];
-  const first = (Array.isArray(xff) ? xff[0] : xff)?.split(",")[0]?.trim();
   const sock = (req.rawRequest as { socket?: { remoteAddress?: string } } | undefined)?.socket?.remoteAddress;
-  return first || req.rawRequest?.ip || sock || "unknown";
+  return clientIpFrom(req.rawRequest?.headers?.["x-forwarded-for"], req.rawRequest?.ip, sock);
 }
 const ipHash = (ip: string) => createHash("sha256").update(ip).digest("hex").slice(0, 24);
 
-/** Per-IP + global fixed-window limits for search and friend requests. */
+/** Per-IP (checked first) + soft/hard global fixed-window limits. */
 async function takeIpLimits(req: CallableRequest, kind: IpKind) {
-  const { perIp, global, windowMs } = IP_LIMITS[kind];
+  const { windowMs, globalSoft } = IP_LIMITS[kind];
   const now = Date.now();
   const bucket = bucketOf(now, windowMs);
   const expiresAt = Timestamp.fromMillis((bucket + 2) * windowMs); // TTL: keep one extra window
   const ipRef = ipRateRef(`${kind}-ip-${ipHash(clientIp(req))}-${bucket}`);
   const gRef = ipRateRef(`${kind}-global-${bucket}`);
-  await db().runTransaction(async (tx) => {
-    const [ipSnap, gSnap] = await Promise.all([tx.get(ipRef), tx.get(gRef)]);
-    const ipNext = bucketTake(ipSnap.data()?.count, perIp);
-    const gNext = bucketTake(gSnap.data()?.count, global);
-    if (ipNext === null || gNext === null) throw new HttpsError("resource-exhausted", `Too many ${kind}s, slow down`);
-    tx.set(ipRef, { kind, scope: "ip", count: ipNext, expiresAt }, { merge: true });
-    tx.set(gRef, { kind, scope: "global", count: gNext, expiresAt }, { merge: true });
+  const crossed = await db().runTransaction(async (tx) => {
+    const ipSnap = await tx.get(ipRef);
+    // Per-IP first: a call over its IP limit never reads or charges the global bucket.
+    const pre = ipLimitDecision(ipSnap.data()?.count, 0, kind);
+    if (!pre.ok) throw new HttpsError("resource-exhausted", `Too many ${kind}s, slow down`);
+    const gSnap = await tx.get(gRef);
+    const d = ipLimitDecision(ipSnap.data()?.count, gSnap.data()?.count, kind);
+    if (!d.ok) throw new HttpsError("resource-exhausted", `Too many ${kind}s, slow down`);
+    tx.set(ipRef, { kind, scope: "ip", count: d.ipNext, expiresAt }, { merge: true });
+    tx.set(gRef, { kind, scope: "global", count: d.gNext, expiresAt }, { merge: true });
+    return d.crossedSoft;
   });
+  if (crossed) logger.error("FRIENDS_GLOBAL_SOFT_CAP: global limit passed its soft cap (still allowing)", { kind, globalSoft, bucket });
 }
 
 /** Record a released username for its former owner (30-day cooldown for everyone else). */
@@ -141,6 +149,9 @@ export const claimUsername = onCall(async (req) => {
   const v = validateUsername(req.data?.username);
   if (!v.ok) throw new HttpsError("invalid-argument", usernameMessage(v.reason));
   const displayName = cleanDisplayName(req.data?.displayName);
+  // First-time claims are limited per IP (a per-account limit can't trigger:
+  // each account claims once). Charged before the claim so failed attempts count too.
+  if (!(await profileRef(uid).get()).exists) await takeIpLimits(req, "claim");
   const res = await db().runTransaction(async (tx) => {
     const [nameSnap, profSnap, tombSnap] = await Promise.all([
       tx.get(nameRef(v.lower)), tx.get(profileRef(uid)), tx.get(tombRef(v.lower)),
@@ -152,9 +163,7 @@ export const claimUsername = onCall(async (req) => {
     }
     const old = profileOf(profSnap);
     if (old && old.username === v.name && old.displayName === displayName) return { changed: false };
-    if (!old) {
-      useRate(tx, uid, rate, "claim"); // first-time claim
-    } else if (old.usernameLower !== v.lower) {
+    if (old && old.usernameLower !== v.lower) {
       useRate(tx, uid, rate, "rename");
       tx.delete(nameRef(old.usernameLower));
       writeTombstone(tx, old.usernameLower, uid);
@@ -451,6 +460,45 @@ export async function deleteFriendData(uid: string) {
   await w.close();
   await db().recursiveDelete(me); // users/{uid} and its friends/requests/blocks/blockedBy
   return { friends: friends.size, requests: reqs.size };
+}
+
+/**
+ * deleteOnlineData's friends step: one retry with a short backoff. If it still
+ * fails, record cleanupFailures/{uid} (server-only) and log FRIENDS_CLEANUP_FAILED
+ * (alert on it); sweepRooms retries the record via retryCleanupFailures.
+ * Never throws, so the account deletion itself always completes.
+ */
+export async function deleteFriendDataOrRecord(uid: string, backoffMs = 500) {
+  try {
+    return await withRetry(() => deleteFriendData(uid), 2, backoffMs);
+  } catch (e) {
+    const error = String((e as Error)?.message ?? e).slice(0, 500);
+    logger.error("FRIENDS_CLEANUP_FAILED: deleteOnlineData friends cleanup failed after retry; queued for sweepRooms", { uid, error });
+    try {
+      await cleanupRef(uid).set({ uid, kind: "friends", error, attempts: 2, failedAt: FieldValue.serverTimestamp(), lastTriedAt: FieldValue.serverTimestamp() });
+    } catch (e2) {
+      logger.error("FRIENDS_CLEANUP_FAILED: could not record cleanupFailures doc", { uid, error: String(e2) });
+    }
+    return { friends: 0, requests: 0 };
+  }
+}
+
+/** sweepRooms phase: retry queued friends cleanups; delete the record on success. */
+export async function retryCleanupFailures(limit = 20) {
+  const snap = await db().collection("cleanupFailures").limit(limit).get();
+  let fixed = 0;
+  for (const d of snap.docs) {
+    try {
+      await deleteFriendData(d.id);
+      await d.ref.delete();
+      fixed++;
+    } catch (e) {
+      const error = String((e as Error)?.message ?? e).slice(0, 500);
+      logger.error("FRIENDS_CLEANUP_FAILED: sweep retry failed", { uid: d.id, error });
+      await d.ref.update({ error, attempts: FieldValue.increment(1), lastTriedAt: FieldValue.serverTimestamp() }).catch(() => undefined);
+    }
+  }
+  return fixed;
 }
 
 /** Server clock for clients (invite card expiry uses server time, not the device clock). */

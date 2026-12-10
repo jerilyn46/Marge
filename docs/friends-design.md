@@ -138,6 +138,13 @@ for blocks written before the reverse index existed; if that query fails (index
 missing) the error is logged and deletion continues. Blocks placed by the deleted user
 have their reverse entries removed too.
 
+If the friends step fails it is retried once after a short backoff; if it still fails,
+`cleanupFailures/{uid}` (server-only: `uid, kind, error, attempts, failedAt,
+lastTriedAt`) is written and `FRIENDS_CLEANUP_FAILED` is logged at ERROR (alert on
+it). The account deletion itself still completes. `sweepRooms` retries up to 20
+pending `cleanupFailures` docs each minute and deletes each one once its cleanup
+succeeds.
+
 New TTL field overrides (automatic cleanup; `sweepRooms` also sweeps them):
 `usernameTombstones.availableAt`, `ipRateLimits.expiresAt` (plus existing `invites.expiresAt`).
 
@@ -149,14 +156,21 @@ New TTL field overrides (automatic cleanup; `sweepRooms` also sweeps them):
 - **Client**: `lib/online/app_check.dart`, activated after Firebase init only when
   `MARGE_FRIENDS=true`. Play Integrity in release; debug provider for debug builds and
   QA builds (`--dart-define=MARGE_QA=true`).
-- **Per-IP and global fixed-window limits** on search and friend requests, using the
-  client IP from `rawRequest` (first `X-Forwarded-For` hop), stored only as a SHA-256
-  prefix in `ipRateLimits/{kind}-{scope}-{bucket}`:
+- **Per-IP and global fixed-window limits** on search, friend requests and first-time
+  username claims, using the client IP from `rawRequest`: the **rightmost**
+  `X-Forwarded-For` hop (the address Google's front end appends; the leftmost entries
+  are client-supplied and spoofable, Tester M1b), else `req.ip`. Stored only as a
+  SHA-256 prefix in `ipRateLimits/{kind}-{scope}-{bucket}`. The per-IP bucket is
+  checked first and a call it rejects never counts against the global bucket. The
+  global bucket is soft/hard (Tester N1): above the soft cap calls are still allowed
+  and `FRIENDS_GLOBAL_SOFT_CAP` is logged once per window (alert on it); only the hard
+  cap rejects.
 
-  | kind | per IP | global | window |
-  |---|---|---|---|
-  | search | 300 | 20,000 | 10 min |
-  | friend request | 100 | 5,000 | 1 hour |
+  | kind | per IP | global soft (log) | global hard (reject) | window |
+  |---|---|---|---|---|
+  | search | 300 | 20,000 | 200,000 | 10 min |
+  | friend request | 100 | 5,000 | 50,000 | 1 hour |
+  | first username claim | 30 | 2,000 | 20,000 | 1 hour |
 
 ### 7.3 Low items
 - (a) `blockUser` removes request edges both ways; `unblockUser` also deletes both
@@ -169,7 +183,9 @@ New TTL field overrides (automatic cleanup; `sweepRooms` also sweeps them):
 - (d) Released usernames get a 30-day tombstone `usernameTombstones/{lower}`
   (`uid` = former owner). Others can't claim it during the cooldown; the former owner
   can reclaim it.
-- (e) First-time username claims are rate limited: 5 per account per 24 h.
+- (e) First-time username claims are rate limited **per IP** (30/hour, see 7.2). The
+  earlier per-account limit (5 per 24 h) was removed: an account only ever makes one
+  first claim (later changes are renames, 5 per 24 h), so it could never trigger (Tester L5).
 - (f) Search over-fetches 25 rows per page, up to 8 pages, until 10 visible results or
   the prefix runs out.
 
