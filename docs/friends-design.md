@@ -121,3 +121,68 @@ turned on in a Play build.
 - Offensive-name filter is a short substring list (has a known Scunthorpe hit:
   "scunthorpe"). No report/moderation flow yet.
 - Display names are still free text (existing behavior); only usernames are filtered.
+
+## 7. Review fixes (Tester's conditional pass on #51)
+
+### 7.1 Deploy order: indexes first
+Order: **(1) Firestore indexes → (2) wait until READY → (3) rules + functions.**
+`functions/scripts/deploy-friends-backend.sh` does this in order; it is a dry run unless
+`--yes` is passed (only after Jerilyn approves a backend deploy).
+
+`deleteOnlineData` no longer depends on the `blocks.uid` collection-group index.
+`blockUser` now also writes a reverse entry `users/{blocked}/blockedBy/{blocker}`.
+On account deletion the server reads that subcollection (a plain subcollection read,
+no index needed) and deletes each blocker's `users/{blocker}/blocks/{deleted}` doc.
+It then *also* tries the legacy `collectionGroup("blocks").where("uid" == me)` query
+for blocks written before the reverse index existed; if that query fails (index
+missing) the error is logged and deletion continues. Blocks placed by the deleted user
+have their reverse entries removed too.
+
+New TTL field overrides (automatic cleanup; `sweepRooms` also sweeps them):
+`usernameTombstones.availableAt`, `ipRateLimits.expiresAt` (plus existing `invites.expiresAt`).
+
+### 7.2 Abuse protection against scripted anonymous accounts
+- **Firebase App Check** on `searchUsers`, `sendFriendRequest`, `claimUsername`.
+  Server switch `FRIENDS_APP_CHECK` = `off` | `monitor` | `enforce`; **default monitor**
+  (missing/invalid token is logged, call allowed). Move to `enforce` only after the
+  console setup below and after the monitor logs show real clients sending tokens.
+- **Client**: `lib/online/app_check.dart`, activated after Firebase init only when
+  `MARGE_FRIENDS=true`. Play Integrity in release; debug provider for debug builds and
+  QA builds (`--dart-define=MARGE_QA=true`).
+- **Per-IP and global fixed-window limits** on search and friend requests, using the
+  client IP from `rawRequest` (first `X-Forwarded-For` hop), stored only as a SHA-256
+  prefix in `ipRateLimits/{kind}-{scope}-{bucket}`:
+
+  | kind | per IP | global | window |
+  |---|---|---|---|
+  | search | 300 | 20,000 | 10 min |
+  | friend request | 100 | 5,000 | 1 hour |
+
+### 7.3 Low items
+- (a) `blockUser` removes request edges both ways; `unblockUser` also deletes both
+  request edges and the reverse entry, so a request sent while blocked no longer sits
+  as "Request sent" after the unblock.
+- (b) Invite card expiry uses server time: `getServerTime` callable → `ServerClock`
+  offset applied to `createdAt`/`expiresAt` comparisons.
+- (c) JOIN on the invite card before settings load is queued and opened as soon as
+  settings (and a table name) are loaded.
+- (d) Released usernames get a 30-day tombstone `usernameTombstones/{lower}`
+  (`uid` = former owner). Others can't claim it during the cooldown; the former owner
+  can reclaim it.
+- (e) First-time username claims are rate limited: 5 per account per 24 h.
+- (f) Search over-fetches 25 rows per page, up to 8 pages, until 10 visible results or
+  the prefix runs out.
+
+### 7.4 App Check console checklist (NOT done — needs Jerilyn)
+1. Firebase console → App Check → Apps: register the Android app
+   `com.jerilynroberts.marge` with the **Play Integrity** provider.
+2. Register the QA app `com.jerilynroberts.marge.qa` too (it uses the debug provider).
+3. Play Console → Setup → App integrity → copy the **App signing key SHA-256**; add it
+   (and the upload key SHA-256) to the Firebase Android app's fingerprints, and make
+   sure Play Integrity API is enabled for the linked Google Cloud project.
+4. App Check → Apps → Manage debug tokens: add a debug token for QA/debug builds (the
+   token is printed in logcat on first run as `DebugAppCheckProvider`).
+5. Leave Cloud Functions **unenforced** in the console; enforcement is via the
+   `FRIENDS_APP_CHECK=enforce` env switch on the friends functions.
+6. Watch logs for `friends app check: missing or invalid token` with `mode: monitor`
+   for a few days before switching to enforce.

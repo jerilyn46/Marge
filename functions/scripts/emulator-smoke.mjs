@@ -1,7 +1,7 @@
 // Smoke test against local emulators only (project demo-marge). Run via: npm run smoke
 const P = process.env.PROJECT ?? "demo-marge";
-const AUTH = "http://127.0.0.1:9099", FN = `http://127.0.0.1:5001/${P}/us-central1`;
-const FS = `http://127.0.0.1:8080/v1/projects/${P}/databases/(default)/documents`;
+const AUTH = `http://127.0.0.1:${process.env.AUTH_PORT ?? 9099}`, FN = `http://127.0.0.1:${process.env.FN_PORT ?? 5001}/${P}/us-central1`;
+const FS = `http://127.0.0.1:${process.env.FS_PORT ?? 8080}/v1/projects/${P}/databases/(default)/documents`;
 let fails = 0;
 const ok = (c, msg) => { console.log(`${c ? "PASS" : "FAIL"} ${msg}`); if (!c) fails++; };
 async function anonU() {

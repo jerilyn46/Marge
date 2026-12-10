@@ -57,7 +57,8 @@ function checkAppCheck(req: CallableRequest, where: string) {
 function clientIp(req: CallableRequest): string {
   const xff = req.rawRequest?.headers?.["x-forwarded-for"];
   const first = (Array.isArray(xff) ? xff[0] : xff)?.split(",")[0]?.trim();
-  return first || req.rawRequest?.ip || "unknown";
+  const sock = (req.rawRequest as { socket?: { remoteAddress?: string } } | undefined)?.socket?.remoteAddress;
+  return first || req.rawRequest?.ip || sock || "unknown";
 }
 const ipHash = (ip: string) => createHash("sha256").update(ip).digest("hex").slice(0, 24);
 

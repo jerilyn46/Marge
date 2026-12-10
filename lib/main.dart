@@ -6,6 +6,7 @@ import 'package:google_fonts/google_fonts.dart';
 
 import 'ads/ad_ids.dart';
 import 'ads/ads_service.dart';
+import 'online/pending_invite_join.dart';
 import 'online/friends_api.dart';
 import 'online/friends_models.dart';
 import 'online/online_flags.dart';
@@ -161,26 +162,29 @@ class _MargeAppState extends ConsumerState<MargeApp>
   final FriendsApi _friendsApi = FirebaseFriendsApi();
   Stream<List<GameInvite>>? _invites;
 
-  GameInvite? _pendingJoin;
+  final PendingInviteJoin<GameInvite> _pendingJoin = PendingInviteJoin();
 
   /// Invite toast JOIN: the lobby seats me from the invite (same checks as a
   /// room code) and goes straight to the match once the host starts.
   /// If settings aren't loaded yet (cold start), remember the invite and open
   /// it as soon as they are, instead of silently doing nothing.
   void _joinInvite(GameInvite invite) {
-    _pendingJoin = invite;
+    _pendingJoin.request(invite);
     _openPendingJoin();
   }
 
   void _openPendingJoin() {
-    final invite = _pendingJoin;
-    if (invite == null || !mounted) return;
+    if (!_pendingJoin.hasPending || !mounted) return;
     final nav = margeNavigatorKey.currentState;
+    if (nav == null) return;
     final settings = ref.read(settingsProvider);
-    if (nav == null || !settings.loaded) return; // retried when settings load
-    // No table name yet: the username gate is showing; open after it.
-    if (!settings.hasUsername) return;
-    _pendingJoin = null;
+    // Not loaded yet, or no table name yet (username gate showing): retried
+    // from build() when settings change.
+    final invite = _pendingJoin.takeIfReady(
+      settingsLoaded: settings.loaded,
+      hasTableName: settings.hasUsername,
+    );
+    if (invite == null) return;
     final name = settings.playerName;
     nav.push<void>(
       MaterialPageRoute(
@@ -221,7 +225,7 @@ class _MargeAppState extends ConsumerState<MargeApp>
   @override
   Widget build(BuildContext context) {
     final settings = ref.watch(settingsProvider);
-    if (kFriendsEnabled && _pendingJoin != null && settings.loaded) {
+    if (kFriendsEnabled && _pendingJoin.hasPending && settings.loaded) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _openPendingJoin());
     }
     final Widget home;

@@ -1,9 +1,10 @@
 // Friends-by-username smoke + rules checks against local emulators only (project demo-marge).
 // Run via: cd functions && npm run smoke:friends   (needs JAVA_HOME for the Firestore emulator)
 const P = process.env.PROJECT ?? "demo-marge";
-const AUTH = "http://127.0.0.1:9099", FN = `http://127.0.0.1:5001/${P}/us-central1`;
+const AUTH_PORT = process.env.AUTH_PORT ?? 9099, FN_PORT = process.env.FN_PORT ?? 5001, FS_PORT = process.env.FS_PORT ?? 8080;
+const AUTH = `http://127.0.0.1:${AUTH_PORT}`, FN = `http://127.0.0.1:${FN_PORT}/${P}/us-central1`;
 const ROOT = `projects/${P}/databases/(default)/documents`;
-const FS = `http://127.0.0.1:8080/v1/${ROOT}`;
+const FS = `http://127.0.0.1:${FS_PORT}/v1/${ROOT}`;
 let fails = 0;
 const ok = (c, msg) => { console.log(`${c ? "PASS" : "FAIL"} ${msg}`); if (!c) fails++; };
 async function anonU() {
@@ -39,7 +40,7 @@ async function clientGet(u, path) {
 async function clientQuery(u, parent, collectionId, where) {
   const sq = { from: [{ collectionId }] };
   if (where) sq.where = { fieldFilter: { field: { fieldPath: where[0] }, op: "EQUAL", value: { stringValue: where[1] } } };
-  const r = await fetch(`http://127.0.0.1:8080/v1/${parent ? `${ROOT}/${parent}` : ROOT}:runQuery`, {
+  const r = await fetch(`http://127.0.0.1:${FS_PORT}/v1/${parent ? `${ROOT}/${parent}` : ROOT}:runQuery`, {
     method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${u.tok}` }, body: JSON.stringify({ structuredQuery: sq }),
   });
   const j = await r.json();
@@ -62,9 +63,31 @@ try {
   await call(C, "claimUsername", { username: "Cat_1" });
   await call(A, "claimUsername", { username: "Ana_2", displayName: "Ana" });
   ok((await adminDoc("usernames/ana_1")) === null && (await adminDoc("usernames/ana_2"))?.uid === A.uid, "rename frees the old name");
+  const tomb = await adminDoc("usernameTombstones/ana_1");
+  ok(tomb?.uid === A.uid && Math.abs(tomb.availableAtMs - (Date.now() + 30 * 86400e3)) < 10 * 60e3, "rename writes a 30-day tombstone for the old name");
+  ok(await fails_(D, "claimUsername", { username: "ANA_1" }, /ALREADY_EXISTS.*recently released/), "cooldown: someone else can't take a released name");
+  await call(A, "claimUsername", { username: "Ana_1", displayName: "Ana" });
+  ok((await adminDoc("usernames/ana_1"))?.uid === A.uid && (await adminDoc("usernameTombstones/ana_1")) === null, "former owner can reclaim during the cooldown (tombstone cleared)");
+  await call(A, "claimUsername", { username: "Ana_2", displayName: "Ana" });
+  await fetch(`${FS}/usernameTombstones/ana_1?updateMask.fieldPaths=availableAtMs&updateMask.fieldPaths=availableAt`, { method: "PATCH",
+    headers: { "content-type": "application/json", authorization: "Bearer owner" },
+    body: JSON.stringify({ fields: { availableAtMs: { integerValue: String(Date.now() - 1000) }, availableAt: { timestampValue: new Date(Date.now() - 1000).toISOString() } } }) });
   await call(D, "claimUsername", { username: "ANA_1" });
-  ok((await adminDoc("usernames/ana_1"))?.uid === D.uid, "freed name can be claimed by someone else");
+  ok((await adminDoc("usernames/ana_1"))?.uid === D.uid && (await adminDoc("usernameTombstones/ana_1")) === null, "after the cooldown anyone can claim the released name");
   ok((await adminDoc(`publicProfiles/${A.uid}`))?.username === "Ana_2", "publicProfiles holds username");
+
+  // ---- review: first-time claim rate limit (3e) ----
+  const F = await anonU();
+  await call(F, "claimUsername", { username: "Fay_1" });
+  ok(((await adminDoc(`rateLimits/${F.uid}`))?.claim ?? []).length === 1, "first-time claim is counted in the per-account 'claim' limit");
+  await fetch(`${FS}/rateLimits/${F.uid}`, { method: "PATCH", headers: { "content-type": "application/json", authorization: "Bearer owner" },
+    body: JSON.stringify({ fields: { claim: { arrayValue: { values: Array.from({ length: 5 }, () => ({ integerValue: String(Date.now()) })) } } } }) });
+  // (F already has a name, so simulate a fresh account whose claim bucket is full)
+  const G = await anonU();
+  await fetch(`${FS}/rateLimits/${G.uid}`, { method: "PATCH", headers: { "content-type": "application/json", authorization: "Bearer owner" },
+    body: JSON.stringify({ fields: { claim: { arrayValue: { values: Array.from({ length: 5 }, () => ({ integerValue: String(Date.now()) })) } } } }) });
+  ok(await fails_(G, "claimUsername", { username: "Gus_1" }, /RESOURCE_EXHAUSTED/), "6th first-time claim in 24 h rejected");
+  await call(F, "deleteOnlineData");
 
   // ---- search ----
   const s1 = (await call(B, "searchUsers", { q: "ANA" })).results;
@@ -143,8 +166,76 @@ try {
   ok(!(await adminDoc(`users/${D.uid}/friends/${C.uid}`)) && !(await adminDoc(`users/${C.uid}/friends/${D.uid}`)), "block by username unfriends both sides");
   await call(D, "unblockUser", { uid: C.uid });
   ok(!(await adminDoc(`users/${D.uid}/blocks/${C.uid}`)), "unblock removes the block");
+
+  // ---- review: block/unblock stuck "sent"; reverse blockedBy; no-index delete ----
+  ok((await adminDoc(`users/${C.uid}/blockedBy/${A.uid}`))?.uid === A.uid, "blockUser writes the reverse index users/{blocked}/blockedBy/{blocker}");
+  ok((await adminDoc(`users/${C.uid}/blockedBy/${D.uid}`)) === null, "unblock removes the reverse index entry");
+  await call(C, "sendFriendRequest", { username: "Ana_2" }); // silently dropped
+  await call(A, "unblockUser", { uid: C.uid });
+  ok(!(await adminDoc(`users/${C.uid}/blockedBy/${A.uid}`)) && !(await adminDoc(`users/${C.uid}/requests/${A.uid}`)) && !(await adminDoc(`users/${A.uid}/requests/${C.uid}`)),
+    "unblock clears the reverse entry and both shadow request edges (no stuck 'sent')");
+  ok((await call(C, "sendFriendRequest", { username: "Ana_2" })).status === "pending" && (await adminList(`users/${A.uid}/requests`)).some((r) => r.id === C.uid),
+    "after unblock, C's new request really reaches A");
+  await call(C, "cancelFriendRequest", { uid: A.uid });
+  await call(A, "blockUser", { uid: C.uid });
+  // Legacy block (placed before the reverse index existed): remove its reverse entry.
+  await fetch(`${FS}/users/${C.uid}/blockedBy/${D.uid}`, { method: "DELETE", headers: { authorization: "Bearer owner" } });
+
+  // ---- review: server clock (3b) ----
+  const st = await call(B, "getServerTime");
+  ok(typeof st.nowMs === "number" && Math.abs(st.nowMs - Date.now()) < 60_000, "getServerTime returns the server clock");
+
+  // ---- review: per-IP + global limits (abuse) ----
+  const { createHash } = await import("node:crypto");
+  const h = createHash("sha256").update("127.0.0.1").digest("hex").slice(0, 24);
+  const ipBucket = Math.floor(Date.now() / (10 * 60e3));
+  await call(B, "searchUsers", { q: "ben" }); // discover the per-IP bucket the emulator actually uses
+  const ipKeys = (await adminList("ipRateLimits")).map((d) => d.id).filter((d) => d.startsWith("search-ip-"));
+  for (const k of new Set([...ipKeys, `search-ip-${h}-${ipBucket}`])) {
+    await fetch(`${FS}/ipRateLimits/${k}`, { method: "PATCH", headers: { "content-type": "application/json", authorization: "Bearer owner" },
+      body: JSON.stringify({ fields: { count: { integerValue: "300" } } }) });
+  }
+  const err = (pr) => pr.then(() => "ok", (e) => e.message);
+  const e1 = await err(call(B, "searchUsers", { q: "ben" }));
+  ok(/RESOURCE_EXHAUSTED/.test(e1), `per-IP search bucket full (300) → search rejected: ${e1.slice(0, 80)}`);
+  const gBucket = Math.floor(Date.now() / (10 * 60e3));
+  await fetch(`${FS}/ipRateLimits/search-global-${gBucket}`, { method: "PATCH", headers: { "content-type": "application/json", authorization: "Bearer owner" },
+    body: JSON.stringify({ fields: { count: { integerValue: "20000" } } }) });
+  const E = await anonU();
+  const e2 = await err(call(E, "searchUsers", { q: "ben" }));
+  ok(/RESOURCE_EXHAUSTED/.test(e2), `global search bucket full (20,000) → any account's search rejected: ${e2.slice(0, 80)}`);
+  const rBucket = Math.floor(Date.now() / 3600e3);
+  await fetch(`${FS}/ipRateLimits/request-global-${rBucket}`, { method: "PATCH", headers: { "content-type": "application/json", authorization: "Bearer owner" },
+    body: JSON.stringify({ fields: { count: { integerValue: "5000" } } }) });
+  const e3 = await err(call(E, "sendFriendRequest", { username: "Ben_1" }));
+  ok(/RESOURCE_EXHAUSTED/.test(e3), `global friend-request bucket full → request rejected: ${e3.slice(0, 80)}`);
+  const ipDocs = (await adminList("ipRateLimits")).map((d) => d.id);
+  ok(ipDocs.some((d) => d.startsWith("search-ip-")) && !ipDocs.some((d) => /unknown/.test(d)), `IP buckets keyed by hashed client IP: ${ipDocs.join(",")}`);
+  for (const d of ipDocs) await fetch(`${FS}/ipRateLimits/${d}`, { method: "DELETE", headers: { authorization: "Bearer owner" } });
+  ok((await err(call(B, "searchUsers", { q: "ben" }))) === "ok", "search works again once the buckets are cleared");
+
   await call(D, "blockUser", { uid: C.uid });
   ok(await clientGet(C, `users/${A.uid}/blocks/${C.uid}`) === 403 && (await clientQuery(A, `users/${A.uid}`, "blocks")).docs.length === 1, "blocks readable by owner only");
+
+  // ---- review: search paging past filtered rows (3f) ----
+  const pad = (n) => String(n).padStart(2, "0");
+  for (let i = 1; i <= 32; i++) {
+    await fetch(`${FS}/publicProfiles/pg_filtered_${pad(i)}`, { method: "PATCH", headers: { "content-type": "application/json", authorization: "Bearer owner" },
+      body: JSON.stringify({ fields: { username: { stringValue: `Pgx_${pad(i)}` }, usernameLower: { stringValue: `pgx_${pad(i)}` }, displayName: { stringValue: "" } } }) });
+    await fetch(`${FS}/users/${B.uid}/blocks/pg_filtered_${pad(i)}`, { method: "PATCH", headers: { "content-type": "application/json", authorization: "Bearer owner" },
+      body: JSON.stringify({ fields: { uid: { stringValue: `pg_filtered_${pad(i)}` } } }) });
+  }
+  for (let i = 1; i <= 5; i++) {
+    await fetch(`${FS}/publicProfiles/pg_visible_${pad(i)}`, { method: "PATCH", headers: { "content-type": "application/json", authorization: "Bearer owner" },
+      body: JSON.stringify({ fields: { username: { stringValue: `Pgx_9${i}` }, usernameLower: { stringValue: `pgx_9${i}` }, displayName: { stringValue: "" } } }) });
+  }
+  const pg = (await call(B, "searchUsers", { q: "pgx" })).results;
+  ok(pg.length === 5 && pg.every((r) => r.username.startsWith("Pgx_9")), `search pages past 32 filtered rows to find the 5 visible ones (${pg.length})`);
+  for (let i = 1; i <= 12; i++) {
+    await fetch(`${FS}/publicProfiles/pg_visible2_${pad(i)}`, { method: "PATCH", headers: { "content-type": "application/json", authorization: "Bearer owner" },
+      body: JSON.stringify({ fields: { username: { stringValue: `Pgx_8${pad(i)}` }, usernameLower: { stringValue: `pgx_8${pad(i)}` }, displayName: { stringValue: "" } } }) });
+  }
+  ok((await call(B, "searchUsers", { q: "pgx" })).results.length === 10, "search returns 10 when enough visible rows exist");
 
   // ---- deleteOnlineData ----
   await call(C, "deleteOnlineData");
@@ -161,6 +252,7 @@ try {
   ok((await adminList(`users/${A.uid}/blocks`)).length === 0 && !(await adminDoc(`users/${A.uid}`)), "A's blocks + users doc gone");
   ok(!(await call(B, "searchUsers", { q: "ana" })).results.some((r) => r.username === "Ana_2"), "deleted user no longer searchable");
   await call(B, "deleteOnlineData"); await call(D, "deleteOnlineData");
+  for (const c of ["publicProfiles"]) for (const d of await adminList(c)) if (d.id.startsWith("pg_")) await fetch(`${FS}/${c}/${d.id}`, { method: "DELETE", headers: { authorization: "Bearer owner" } });
   ok((await adminList("invites")).length === 0 && (await adminList("publicProfiles")).length === 0 && (await adminList("usernames")).length === 0,
     "all friend data gone after everyone deletes");
 } catch (e) { ok(false, e.message); }
