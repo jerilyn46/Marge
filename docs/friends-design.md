@@ -187,6 +187,9 @@ New TTL field overrides (automatic cleanup; `sweepRooms` also sweeps them):
 6. Watch logs for `friends app check: missing or invalid token` with `mode: monitor`
    for a few days before switching to enforce.
 
+Also: the friends cleanup inside `deleteOnlineData` is best-effort (try/catch + error
+log), so it can never stop the room scrubbing or the Auth-user deletion for 0.1.46 users.
+
 ### 7.5 Deleted account's old sign-in token (Tester L7)
 `deleteOnlineData` already deleted the Firebase Auth user, but callable auth only
 verifies the ID-token signature (no revocation check), so an old token kept working
