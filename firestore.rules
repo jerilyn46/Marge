@@ -2,11 +2,30 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{db}/documents {
     // Clients never write; all mutations via Cloud Functions (Admin SDK).
+    function me(uid) { return request.auth != null && request.auth.uid == uid; }
     match /rooms/{roomId} {
       allow read: if request.auth != null && request.auth.uid in resource.data.memberUids;
       match /private/{doc=**} { allow read, write: if false; }
     }
-    match /users/{uid} { allow read: if request.auth != null && request.auth.uid == uid; }
+    match /users/{uid} {
+      allow read: if me(uid);
+      // Friends by username: owner-only reads of their own lists.
+      match /friends/{other} { allow read: if me(uid); }
+      match /requests/{other} { allow read: if me(uid); }
+      match /blocks/{other} { allow read: if me(uid); }
+    }
+    // Your own username/display name. Others only see public fields via the
+    // searchUsers callable (never by reading this collection).
+    match /publicProfiles/{uid} { allow read: if me(uid); }
+    // Friend invites: only the sender and recipient can read one; the client
+    // query must filter on `to == uid` (or `from == uid`).
+    match /invites/{id} {
+      allow read: if request.auth != null
+        && (resource.data.to == request.auth.uid || resource.data.from == request.auth.uid);
+    }
+    // Failed friends cleanups queued by deleteOnlineData for sweepRooms: server-only.
+    match /cleanupFailures/{uid} { allow read, write: if false; }
+    // usernames/*, rateLimits/*, pushTokens/*, roomCodes/*: server-only.
     match /{document=**} { allow read, write: if false; }
   }
 }

@@ -3,6 +3,8 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart';
 
+import 'app_check.dart';
+import 'online_flags.dart';
 import 'online_errors.dart';
 import 'turn_push.dart';
 
@@ -24,6 +26,7 @@ class OnlineAuthService {
       if (Firebase.apps.isEmpty) {
         await Firebase.initializeApp();
       }
+      if (kFriendsEnabled) await FriendsAppCheck.activate();
       _ready = true;
       return true;
     } catch (e) {

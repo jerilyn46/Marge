@@ -99,31 +99,76 @@ export function validToken(t: unknown): t is string {
   return typeof t === "string" && t.length >= 20 && t.length <= 4096 && !/\s/.test(t);
 }
 
+/** FCM message shape shared by turn and invite pushes. */
+export type PushMessage = ReturnType<typeof turnPushMessage> | ReturnType<typeof invitePushMessage>;
+
 export interface PushDeps {
   getTokens(uid: string): Promise<string[]>;
-  send(msg: ReturnType<typeof turnPushMessage>): Promise<{ responses: SendResult[] }>;
+  send(msg: PushMessage): Promise<{ responses: SendResult[] }>;
   removeTokens(uid: string, dead: string[]): Promise<void>;
   log?(msg: string, extra?: Record<string, unknown>): void;
 }
 
-/** Send one turn push; prune dead tokens. Never throws (a push must not fail a move). */
-export async function sendTurnPush(p: TurnPush | null, deps: PushDeps): Promise<{ sent: number; pruned: number }> {
-  if (!p) return { sent: 0, pruned: 0 };
+/** Send one push to every token of `uid`; prune dead tokens. Never throws (a push must not fail a move). */
+async function sendToUser(uid: string, build: (tokens: string[]) => PushMessage, deps: PushDeps,
+  label: string, ctx: Record<string, unknown>): Promise<{ sent: number; pruned: number }> {
   try {
-    const tokens = await deps.getTokens(p.uid);
+    const tokens = await deps.getTokens(uid);
     if (!tokens.length) return { sent: 0, pruned: 0 };
-    const res = await deps.send(turnPushMessage(p, tokens));
+    const res = await deps.send(build(tokens));
     const dead = deadTokens(tokens, res.responses);
-    if (dead.length) await deps.removeTokens(p.uid, dead);
+    if (dead.length) await deps.removeTokens(uid, dead);
     const sent = res.responses.filter((r) => r.success).length;
     const failed = res.responses.filter((r) => !r.success);
     const errors = [...new Set(failed.map((r) => r.error?.code ?? "unknown"))];
     // FCM error text (never the token itself) tells a bad token from a bad payload.
     const details = [...new Set(failed.map((r) => String(r.error?.message ?? "").replace(/[A-Za-z0-9_:-]{40,}/g, "<redacted>").slice(0, 160)))];
-    deps.log?.("turn push", { roomId: p.roomId, seat: p.seat, tokens: tokens.length, sent, pruned: dead.length, errors, details });
+    deps.log?.(label, { ...ctx, tokens: tokens.length, sent, pruned: dead.length, errors, details });
     return { sent, pruned: dead.length };
   } catch (e) {
-    deps.log?.("turn push failed", { roomId: p.roomId, seat: p.seat, error: String((e as Error)?.message ?? e) });
+    deps.log?.(`${label} failed`, { ...ctx, error: String((e as Error)?.message ?? e) });
     return { sent: 0, pruned: 0 };
   }
+}
+
+/** Send one turn push; prune dead tokens. Never throws (a push must not fail a move). */
+export async function sendTurnPush(p: TurnPush | null, deps: PushDeps): Promise<{ sent: number; pruned: number }> {
+  if (!p) return { sent: 0, pruned: 0 };
+  return sendToUser(p.uid, (tokens) => turnPushMessage(p, tokens), deps, "turn push", { roomId: p.roomId, seat: p.seat });
+}
+
+// ---------- friend invites ----------
+
+export const INVITE_CHANNEL_ID = "marge_online_invites";
+/** Invites expire after 10 min; FCM drops a push older than that. */
+export const INVITE_PUSH_TTL_MS = 10 * 60_000;
+
+export interface InvitePush { uid: string; inviteId: string; roomId: string; code: string; fromName: string }
+
+export function invitePushText(fromName: string, code: string): { title: string; body: string } {
+  const who = fromName.trim() || "A friend";
+  return {
+    title: `${who} invited you to Marge`,
+    body: code ? `Tap to join room ${code}. The invite expires in 10 minutes.` : "Tap to join. The invite expires in 10 minutes.",
+  };
+}
+
+export function invitePushMessage(p: InvitePush, tokens: string[]) {
+  const { title, body } = invitePushText(p.fromName, p.code);
+  return {
+    tokens,
+    notification: { title, body },
+    data: { type: "invite", inviteId: p.inviteId, roomId: p.roomId, code: p.code },
+    android: {
+      priority: "high" as const,
+      ttl: INVITE_PUSH_TTL_MS,
+      collapseKey: `invite-${p.inviteId}`,
+      notification: { channelId: INVITE_CHANNEL_ID, tag: `invite-${p.inviteId}` },
+    },
+  };
+}
+
+export async function sendInvitePush(p: InvitePush | null, deps: PushDeps): Promise<{ sent: number; pruned: number }> {
+  if (!p) return { sent: 0, pruned: 0 };
+  return sendToUser(p.uid, (tokens) => invitePushMessage(p, tokens), deps, "invite push", { inviteId: p.inviteId, roomId: p.roomId });
 }

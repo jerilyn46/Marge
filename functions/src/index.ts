@@ -4,8 +4,6 @@
  * Rules live in ./engine.ts (port of lib/engine). See docs/multiplayer-invite-mvp.md.
  */
 import { initializeApp } from "firebase-admin/app";
-import { getAuth } from "firebase-admin/auth";
-import { getMessaging, MulticastMessage } from "firebase-admin/messaging";
 import { FieldValue, getFirestore, Timestamp, Transaction } from "firebase-admin/firestore";
 import { onSchedule } from "firebase-functions/v2/scheduler";
 import { randomInt } from "node:crypto";
@@ -14,9 +12,13 @@ import {
   settlePot,
 } from "./engine";
 import { mergeTokens, sendTurnPush, TurnPush, turnPushRecipient, TurnSnap, turnSnap, validToken } from "./push";
-import { ABANDONED_RETENTION_MS, FINISHED_RETENTION_MS, scrubRoom, settleFinishedPot, sweepAction } from "./rooms";
+import { pushDeps, pushTokens } from "./pushWiring";
+import { deleteFriendDataOrRecord, retryCleanupFailures, sweepExpiredInvites, sweepFriendsExpiry, takeInvite } from "./friendsApi";
+export * from "./friendsApi";
+import { ABANDONED_RETENTION_MS, cleanRoomCode, FINISHED_RETENTION_MS, scrubRoom, settleFinishedPot, sweepAction } from "./rooms";
 import { logger } from "firebase-functions";
 import { HttpsError, onCall, CallableRequest } from "firebase-functions/v2/https";
+import { markAccountDeleted, uidOfChecked } from "./authGuard";
 
 initializeApp();
 const db = getFirestore();
@@ -26,10 +28,7 @@ const STARTING_GEMS = 100;
 const MAX_CLIENT_CLAIM = 5000; // MVP cap on first-auth seed (honesty risk)
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O/1/I
 
-function uidOf(req: CallableRequest): string {
-  if (!req.auth) throw new HttpsError("unauthenticated", "Sign in first");
-  return req.auth.uid;
-}
+
 
 function seatLabel(name: unknown, uid: string): string {
   const n = typeof name === "string" ? name.trim().slice(0, 20) : "";
@@ -59,7 +58,7 @@ async function ensureUser(tx: Transaction, uid: string, name: unknown, claim: un
 }
 
 export const createRoom = onCall(async (req) => {
-  const uid = uidOf(req);
+  const uid = await uidOfChecked(req);
   const { seatCount = 4, botCount = 0, ante = 10, displayName, clientGemClaim } = req.data ?? {};
   if (seatCount < 2 || seatCount > 8 || botCount < 0 || botCount >= seatCount) {
     throw new HttpsError("invalid-argument", "Bad seat/bot counts");
@@ -87,25 +86,41 @@ export const createRoom = onCall(async (req) => {
   return { roomId: roomRef.id, code };
 });
 
+/** Seat `uid` in a lobby room (shared by joinRoom and acceptInvite). Rejoin is a no-op. */
+async function joinTx(tx: Transaction, roomId: string, uid: string, displayName: unknown, claim: unknown) {
+  const ref = db.collection("rooms").doc(roomId);
+  const room = (await tx.get(ref)).data();
+  if (!room || room.status !== "lobby") throw new HttpsError("failed-precondition", "Room not open");
+  const gems = await ensureUser(tx, uid, displayName, claim);
+  if (gems < room.ante) throw new HttpsError("failed-precondition", "Not enough online gems");
+  const seats = room.seats as Array<Record<string, unknown>>;
+  if (seats.some((s) => s.uid === uid)) return; // rejoin
+  const open = seats.find((s) => s.kind === "open");
+  if (!open) throw new HttpsError("resource-exhausted", "Room full");
+  Object.assign(open, { kind: "human", uid, displayName: seatLabel(displayName, uid), connected: true });
+  tx.update(ref, { seats, memberUids: FieldValue.arrayUnion(uid), version: FieldValue.increment(1),
+    lastActivity: FieldValue.serverTimestamp() });
+}
+
 export const joinRoom = onCall(async (req) => {
-  const uid = uidOf(req);
-  const code = String(req.data?.code ?? "").toUpperCase();
+  const uid = await uidOfChecked(req);
+  const code = cleanRoomCode(req.data?.code);
+  if (!code) throw new HttpsError("not-found", "No room with that code"); // blank/whitespace: not internal
   const codeSnap = await db.collection("roomCodes").doc(code).get();
   if (!codeSnap.exists) throw new HttpsError("not-found", "No room with that code");
   const roomId = codeSnap.data()!.roomId as string;
-  await db.runTransaction(async (tx) => {
-    const ref = db.collection("rooms").doc(roomId);
-    const room = (await tx.get(ref)).data();
-    if (!room || room.status !== "lobby") throw new HttpsError("failed-precondition", "Room not open");
-    const gems = await ensureUser(tx, uid, req.data?.displayName, req.data?.clientGemClaim);
-    if (gems < room.ante) throw new HttpsError("failed-precondition", "Not enough online gems");
-    const seats = room.seats as Array<Record<string, unknown>>;
-    if (seats.some((s) => s.uid === uid)) return; // rejoin
-    const open = seats.find((s) => s.kind === "open");
-    if (!open) throw new HttpsError("resource-exhausted", "Room full");
-    Object.assign(open, { kind: "human", uid, displayName: seatLabel(req.data?.displayName, uid), connected: true });
-    tx.update(ref, { seats, memberUids: FieldValue.arrayUnion(uid), version: FieldValue.increment(1),
-      lastActivity: FieldValue.serverTimestamp() });
+  await db.runTransaction((tx) => joinTx(tx, roomId, uid, req.data?.displayName, req.data?.clientGemClaim));
+  return { roomId };
+});
+
+/** Friend invite → seat in the inviter's lobby (same checks as joinRoom); the invite is used up. */
+export const acceptInvite = onCall(async (req) => {
+  const uid = await uidOfChecked(req);
+  const roomId = await db.runTransaction(async (tx) => {
+    const inv = await takeInvite(tx, req.data?.inviteId, uid);
+    await joinTx(tx, inv.roomId, uid, req.data?.displayName, req.data?.clientGemClaim);
+    tx.delete(inv.ref);
+    return inv.roomId;
   });
   return { roomId };
 });
@@ -157,19 +172,6 @@ function commitMatch(tx: Transaction, ref: FirebaseFirestore.DocumentReference, 
   return turn ? turnPushRecipient(turn.before, display, turn.actorUid, ref.id, room?.code, turn.played ?? true) : null;
 }
 
-/** Admin SDK wiring for push.ts. Token values are never logged. */
-const pushTokens = (uid: string) => db.collection("pushTokens").doc(uid);
-const pushDeps = {
-  async getTokens(uid: string) {
-    const t = (await pushTokens(uid).get()).data()?.tokens;
-    return Array.isArray(t) ? t.filter((x): x is string => typeof x === "string") : [];
-  },
-  send: (msg: MulticastMessage) => getMessaging().sendEachForMulticast(msg),
-  async removeTokens(uid: string, dead: string[]) {
-    await pushTokens(uid).set({ tokens: FieldValue.arrayRemove(...dead) }, { merge: true });
-  },
-  log: (msg: string, extra?: Record<string, unknown>) => logger.info(msg, extra),
-};
 const notifyTurn = (p: TurnPush | null) => sendTurnPush(p, pushDeps);
 
 async function withRoom<T>(roomId: string, fn: (tx: Transaction, ref: FirebaseFirestore.DocumentReference, room: Record<string, any>) => Promise<T>) {
@@ -196,7 +198,7 @@ function checkVersion(room: Record<string, any>, expected: unknown) {
 }
 
 export const leaveRoom = onCall(async (req) => {
-  const uid = uidOf(req);
+  const uid = await uidOfChecked(req);
   const push = await withRoom(req.data?.roomId, async (tx, ref, room): Promise<TurnPush | null> => {
     const i = mySeat(room, uid);
     if (room.status === "lobby") {
@@ -231,7 +233,7 @@ export const leaveRoom = onCall(async (req) => {
 
 /** Host heartbeat while waiting in the lobby: bumps lastActivity so the 30-min idle sweep keeps the code alive. */
 export const keepLobby = onCall(async (req) => {
-  const uid = uidOf(req);
+  const uid = await uidOfChecked(req);
   await withRoom(req.data?.roomId, async (tx, ref, room) => {
     if (room.hostUid !== uid) throw new HttpsError("permission-denied", "Host only");
     if (room.status !== "lobby") throw new HttpsError("failed-precondition", "Room not open");
@@ -241,7 +243,7 @@ export const keepLobby = onCall(async (req) => {
 });
 
 export const startMatch = onCall(async (req) => {
-  const uid = uidOf(req);
+  const uid = await uidOfChecked(req);
   const push = await withRoom(req.data?.roomId, async (tx, ref, room) => {
     if (room.hostUid !== uid) throw new HttpsError("permission-denied", "Host only");
     if (room.status !== "lobby") throw new HttpsError("failed-precondition", "Already started");
@@ -274,7 +276,7 @@ export const startMatch = onCall(async (req) => {
 });
 
 async function act(req: CallableRequest, fn: (m: MatchState, seat: number) => void) {
-  const uid = uidOf(req);
+  const uid = await uidOfChecked(req);
   const push = await withRoom(req.data?.roomId, async (tx, ref, room) => {
     if (room.status !== "playing") throw new HttpsError("failed-precondition", "Match not running");
     checkVersion(room, req.data?.expectedVersion);
@@ -299,7 +301,7 @@ export const submitKeep = onCall((req) => act(req, (m, seat) => bank(m, seat)));
 
 /** Host ends the match early: everyone keeps their table bank. */
 export const endMatch = onCall(async (req) => {
-  const uid = uidOf(req);
+  const uid = await uidOfChecked(req);
   await withRoom(req.data?.roomId, async (tx, ref, room) => {
     if (room.hostUid !== uid) throw new HttpsError("permission-denied", "Host only");
     if (room.status !== "playing") return;
@@ -349,6 +351,16 @@ export const sweepRooms = onSchedule("every 1 minutes", async () => {
       tx.update(ref, { status: "abandoned", lastActivity: FieldValue.serverTimestamp() });
       tx.delete(db.collection("roomCodes").doc(room.code));
     }));
+  try {
+    const n = await sweepExpiredInvites(now); // friend invites past expiresAt (TTL policy is the backstop)
+    if (n) logger.info("sweepRooms expired invites", { n });
+    const f = await sweepFriendsExpiry(now); // username tombstones past cooldown, old IP-limit buckets
+    if (f) logger.info("sweepRooms expired friends docs", { n: f });
+  } catch (e) { logger.error("sweepRooms invites failed", e); }
+  try {
+    const c = await retryCleanupFailures(); // queued friends cleanups from deleteOnlineData
+    if (c) logger.info("sweepRooms retried friends cleanups", { n: c });
+  } catch (e) { logger.error("FRIENDS_CLEANUP_FAILED: sweepRooms cleanupFailures query failed", e); }
   for (const [status, keepMs] of [["finished", FINISHED_RETENTION_MS], ["abandoned", ABANDONED_RETENTION_MS]] as const) {
     await phase(`delete-${status}`, rooms.where("status", "==", status)
       .where("lastActivity", "<", Timestamp.fromMillis(now - keepMs)).limit(200), (d) =>
@@ -361,7 +373,7 @@ export const sweepRooms = onSchedule("every 1 minutes", async () => {
 
 /** "Delete my online data" (required before online Play review). */
 export const deleteOnlineData = onCall(async (req) => {
-  const uid = uidOf(req);
+  const uid = await uidOfChecked(req);
   const rooms = await db.collection("rooms").where("memberUids", "array-contains", uid).get();
   let roomsDeleted = 0;
   for (const doc of rooms.docs) {
@@ -389,9 +401,13 @@ export const deleteOnlineData = onCall(async (req) => {
     await notifyTurn(push);
   }
   await pushTokens(uid).delete();
+  // A friends-cleanup failure must not stop the account deletion (rooms are
+  // already scrubbed above; the Auth user is deleted below): one retry, then
+  // cleanupFailures/{uid} + FRIENDS_CLEANUP_FAILED log, retried by sweepRooms.
+  const friends = await deleteFriendDataOrRecord(uid);
   await db.collection("users").doc(uid).delete();
-  await getAuth().deleteUser(uid);
-  return { ok: true, roomsScrubbed: rooms.size, roomsDeleted };
+  await markAccountDeleted(uid); // deletedAccounts marker + revoke refresh tokens + delete Auth user (L7)
+  return { ok: true, roomsScrubbed: rooms.size, roomsDeleted, friendsRemoved: friends.friends };
 });
 
 /**
@@ -399,7 +415,7 @@ export const deleteOnlineData = onCall(async (req) => {
  * server-only). `replaces` = the previous token on refresh. Newest 5 kept.
  */
 export const registerPushToken = onCall(async (req) => {
-  const uid = uidOf(req);
+  const uid = await uidOfChecked(req);
   const token = req.data?.token;
   if (!validToken(token)) throw new HttpsError("invalid-argument", "Bad push token");
   const ref = pushTokens(uid);
