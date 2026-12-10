@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'auth_service.dart';
+import 'online_flags.dart';
 
 /// "Delete my online data" — required before online Play review.
 /// Deletes the anonymous account plus server room/gem/name data.
@@ -9,8 +10,9 @@ Future<bool> confirmAndDeleteOnlineData(BuildContext context) async {
     context: context,
     builder: (c) => AlertDialog(
       title: const Text('Delete my online data?'),
-      content: const Text(
-        'Deletes your online account, display name, online gem balance and '
+      content: Text(
+        'Deletes your online account, display name, online gem balance'
+        '${kFriendsEnabled ? ', username, online friends, friend requests, blocks and game invites' : ''} and '
         'room history from our servers. Your name may still appear on results '
         'of games that already finished until those rooms clear within 24 '
         'hours. Offline play and your on-device gems are not affected. This '

@@ -6,6 +6,8 @@ import 'package:google_fonts/google_fonts.dart';
 
 import 'ads/ad_ids.dart';
 import 'ads/ads_service.dart';
+import 'online/friends_api.dart';
+import 'online/friends_models.dart';
 import 'online/online_flags.dart';
 import 'online/turn_push.dart';
 import 'services/coin_ledger.dart';
@@ -24,6 +26,7 @@ import 'ui/screens/online_match_screen.dart';
 import 'ui/screens/username_screen.dart';
 import 'ui/system_ui.dart';
 import 'ui/theme/marge_theme.dart';
+import 'ui/widgets/invite_toast.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -155,6 +158,27 @@ class _MargeAppState extends ConsumerState<MargeApp>
     );
   }
 
+  final FriendsApi _friendsApi = FirebaseFriendsApi();
+  Stream<List<GameInvite>>? _invites;
+
+  /// Invite toast JOIN: the lobby seats me from the invite (same checks as a
+  /// room code) and goes straight to the match once the host starts.
+  void _joinInvite(GameInvite invite) {
+    final nav = margeNavigatorKey.currentState;
+    final settings = ref.read(settingsProvider);
+    if (nav == null || !settings.loaded || !settings.hasUsername) return;
+    final name = settings.playerName;
+    nav.push<void>(
+      MaterialPageRoute(
+        builder: (_) => OnlineLobbyScreen(
+          displayName: name,
+          gemClaim: ref.read(coinLedgerProvider).availableHumanGems(name),
+          acceptInviteId: invite.id,
+        ),
+      ),
+    );
+  }
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
@@ -198,6 +222,15 @@ class _MargeAppState extends ConsumerState<MargeApp>
       debugShowCheckedModeBanner: false,
       theme: buildMargeTheme(),
       home: home,
+      // Friends builds: "X invited you to a game" card over every screen.
+      builder: kFriendsEnabled
+          ? (context, child) => InviteToastHost(
+              invites: _invites ??= watchSignedInInvites(_friendsApi),
+              onJoin: _joinInvite,
+              onDismiss: (i) => _friendsApi.declineInvite(i.id),
+              child: child ?? const SizedBox.shrink(),
+            )
+          : null,
     );
   }
 }

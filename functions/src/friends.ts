@@ -1,0 +1,110 @@
+/**
+ * Friends by username — pure helpers (no Firebase imports), unit-tested in
+ * test/friends.test.ts. Callables live in ./friendsApi.ts.
+ * The Dart client mirrors these lists in lib/online/username_rules.dart; a Dart
+ * test parses this file so the two can't drift.
+ */
+
+export const USERNAME_MIN = 3;
+export const USERNAME_MAX = 16;
+export const SEARCH_MIN = 3;
+export const SEARCH_RESULTS = 10;
+/** How many prefix matches to read before dropping self/blocked (then cap to SEARCH_RESULTS). */
+export const SEARCH_SCAN = 25;
+export const INVITE_TTL_MS = 10 * 60_000;
+
+// BEGIN RESERVED_USERNAMES
+export const RESERVED_USERNAMES = [
+  "admin", "administrator", "marge", "margeofficial", "marge_official", "margesupport", "marge_support",
+  "margeteam", "marge_team", "moderator", "mod", "support", "help", "helpdesk", "staff", "official",
+  "system", "root", "null", "undefined", "everyone", "bot", "owner", "developer", "dev", "security",
+  "player", "host", "guest", "anonymous", "deleted", "left_player", "you", "me",
+];
+// END RESERVED_USERNAMES
+
+// BEGIN RESERVED_PREFIXES
+export const RESERVED_PREFIXES = ["admin", "moderator", "marge_", "official_", "support_"];
+// END RESERVED_PREFIXES
+
+/**
+ * Checked as substrings after leet-folding (0→o, 1→i, 3→e, 4→a, 5→s, 7→t, 8→b)
+ * and dropping underscores. Kept to unambiguous slurs/profanity so normal
+ * names (e.g. "dickens", "cocktail") are not caught ("scunthorpe" still is).
+ */
+// BEGIN BLOCKED_SUBSTRINGS
+export const BLOCKED_SUBSTRINGS = [
+  "fuck", "shit", "cunt", "nigger", "nigga", "faggot", "bitch", "whore", "slut", "rapist",
+  "hitler", "nazi", "kike", "chink", "retard", "pedo", "molest", "kkk", "porn",
+];
+// END BLOCKED_SUBSTRINGS
+
+export type UsernameCheck =
+  | { ok: true; name: string; lower: string }
+  | { ok: false; reason: "length" | "chars" | "reserved" | "offensive" };
+
+const LEET: Record<string, string> = { "0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "8": "b" };
+
+export function foldForFilter(lower: string): string {
+  return lower.replace(/_/g, "").replace(/[0-9]/g, (d) => LEET[d] ?? d);
+}
+
+/** 3–16 chars, letters/digits/underscore, not reserved/offensive. Case kept for display, unique by lowercase. */
+export function validateUsername(raw: unknown): UsernameCheck {
+  const name = typeof raw === "string" ? raw.trim() : "";
+  if (name.length < USERNAME_MIN || name.length > USERNAME_MAX) return { ok: false, reason: "length" };
+  if (!/^[A-Za-z0-9_]+$/.test(name)) return { ok: false, reason: "chars" };
+  const lower = name.toLowerCase();
+  if (RESERVED_USERNAMES.includes(lower) || RESERVED_PREFIXES.some((p) => lower.startsWith(p))) {
+    return { ok: false, reason: "reserved" };
+  }
+  const folded = foldForFilter(lower);
+  if (BLOCKED_SUBSTRINGS.some((w) => folded.includes(w) || lower.includes(w))) return { ok: false, reason: "offensive" };
+  return { ok: true, name, lower };
+}
+
+export function usernameMessage(reason: string): string {
+  switch (reason) {
+    case "length": return `Username must be ${USERNAME_MIN}-${USERNAME_MAX} characters`;
+    case "chars": return "Username: letters, numbers and _ only";
+    default: return "Username not allowed";
+  }
+}
+
+/** Search text → lowercase prefix, or null when too short / has characters a username can't have. */
+export function searchPrefix(raw: unknown): string | null {
+  const q = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (q.length < SEARCH_MIN || q.length > USERNAME_MAX || !/^[a-z0-9_]+$/.test(q)) return null;
+  return q;
+}
+
+/** Display name shown next to a username (same 20-char cap as seat labels); empty = none. */
+export function cleanDisplayName(raw: unknown): string {
+  return typeof raw === "string" ? raw.trim().replace(/\s+/g, " ").slice(0, 20) : "";
+}
+
+export type RateKind = "request" | "invite" | "search" | "rename";
+export const RATE_LIMITS: Record<RateKind, { max: number; windowMs: number }> = {
+  request: { max: 20, windowMs: 60 * 60_000 },
+  invite: { max: 30, windowMs: 60 * 60_000 },
+  search: { max: 60, windowMs: 10 * 60_000 },
+  rename: { max: 5, windowMs: 24 * 60 * 60_000 },
+};
+
+/**
+ * Sliding-window limiter over stored millisecond stamps.
+ * Returns the stamps to store (old ones dropped, `now` appended) or null when over the limit.
+ */
+export function rateTake(stamps: unknown, kind: RateKind, now: number): number[] | null {
+  const { max, windowMs } = RATE_LIMITS[kind];
+  const live = (Array.isArray(stamps) ? stamps : []).filter((t): t is number => typeof t === "number" && t > now - windowMs);
+  if (live.length >= max) return null;
+  return [...live, now];
+}
+
+export const inviteId = (from: string, to: string) => `${from}_${to}`;
+
+export function inviteLive(expiresAtMs: number | null | undefined, now: number): boolean {
+  return typeof expiresAtMs === "number" && expiresAtMs > now;
+}
+
+export type Relation = "none" | "friend" | "outgoing" | "incoming";

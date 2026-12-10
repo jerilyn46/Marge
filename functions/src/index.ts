@@ -5,7 +5,6 @@
  */
 import { initializeApp } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
-import { getMessaging, MulticastMessage } from "firebase-admin/messaging";
 import { FieldValue, getFirestore, Timestamp, Transaction } from "firebase-admin/firestore";
 import { onSchedule } from "firebase-functions/v2/scheduler";
 import { randomInt } from "node:crypto";
@@ -14,6 +13,9 @@ import {
   settlePot,
 } from "./engine";
 import { mergeTokens, sendTurnPush, TurnPush, turnPushRecipient, TurnSnap, turnSnap, validToken } from "./push";
+import { pushDeps, pushTokens } from "./pushWiring";
+import { deleteFriendData, sweepExpiredInvites, takeInvite } from "./friendsApi";
+export * from "./friendsApi";
 import { ABANDONED_RETENTION_MS, FINISHED_RETENTION_MS, scrubRoom, settleFinishedPot, sweepAction } from "./rooms";
 import { logger } from "firebase-functions";
 import { HttpsError, onCall, CallableRequest } from "firebase-functions/v2/https";
@@ -87,25 +89,40 @@ export const createRoom = onCall(async (req) => {
   return { roomId: roomRef.id, code };
 });
 
+/** Seat `uid` in a lobby room (shared by joinRoom and acceptInvite). Rejoin is a no-op. */
+async function joinTx(tx: Transaction, roomId: string, uid: string, displayName: unknown, claim: unknown) {
+  const ref = db.collection("rooms").doc(roomId);
+  const room = (await tx.get(ref)).data();
+  if (!room || room.status !== "lobby") throw new HttpsError("failed-precondition", "Room not open");
+  const gems = await ensureUser(tx, uid, displayName, claim);
+  if (gems < room.ante) throw new HttpsError("failed-precondition", "Not enough online gems");
+  const seats = room.seats as Array<Record<string, unknown>>;
+  if (seats.some((s) => s.uid === uid)) return; // rejoin
+  const open = seats.find((s) => s.kind === "open");
+  if (!open) throw new HttpsError("resource-exhausted", "Room full");
+  Object.assign(open, { kind: "human", uid, displayName: seatLabel(displayName, uid), connected: true });
+  tx.update(ref, { seats, memberUids: FieldValue.arrayUnion(uid), version: FieldValue.increment(1),
+    lastActivity: FieldValue.serverTimestamp() });
+}
+
 export const joinRoom = onCall(async (req) => {
   const uid = uidOf(req);
   const code = String(req.data?.code ?? "").toUpperCase();
   const codeSnap = await db.collection("roomCodes").doc(code).get();
   if (!codeSnap.exists) throw new HttpsError("not-found", "No room with that code");
   const roomId = codeSnap.data()!.roomId as string;
-  await db.runTransaction(async (tx) => {
-    const ref = db.collection("rooms").doc(roomId);
-    const room = (await tx.get(ref)).data();
-    if (!room || room.status !== "lobby") throw new HttpsError("failed-precondition", "Room not open");
-    const gems = await ensureUser(tx, uid, req.data?.displayName, req.data?.clientGemClaim);
-    if (gems < room.ante) throw new HttpsError("failed-precondition", "Not enough online gems");
-    const seats = room.seats as Array<Record<string, unknown>>;
-    if (seats.some((s) => s.uid === uid)) return; // rejoin
-    const open = seats.find((s) => s.kind === "open");
-    if (!open) throw new HttpsError("resource-exhausted", "Room full");
-    Object.assign(open, { kind: "human", uid, displayName: seatLabel(req.data?.displayName, uid), connected: true });
-    tx.update(ref, { seats, memberUids: FieldValue.arrayUnion(uid), version: FieldValue.increment(1),
-      lastActivity: FieldValue.serverTimestamp() });
+  await db.runTransaction((tx) => joinTx(tx, roomId, uid, req.data?.displayName, req.data?.clientGemClaim));
+  return { roomId };
+});
+
+/** Friend invite → seat in the inviter's lobby (same checks as joinRoom); the invite is used up. */
+export const acceptInvite = onCall(async (req) => {
+  const uid = uidOf(req);
+  const roomId = await db.runTransaction(async (tx) => {
+    const inv = await takeInvite(tx, req.data?.inviteId, uid);
+    await joinTx(tx, inv.roomId, uid, req.data?.displayName, req.data?.clientGemClaim);
+    tx.delete(inv.ref);
+    return inv.roomId;
   });
   return { roomId };
 });
@@ -157,19 +174,6 @@ function commitMatch(tx: Transaction, ref: FirebaseFirestore.DocumentReference, 
   return turn ? turnPushRecipient(turn.before, display, turn.actorUid, ref.id, room?.code, turn.played ?? true) : null;
 }
 
-/** Admin SDK wiring for push.ts. Token values are never logged. */
-const pushTokens = (uid: string) => db.collection("pushTokens").doc(uid);
-const pushDeps = {
-  async getTokens(uid: string) {
-    const t = (await pushTokens(uid).get()).data()?.tokens;
-    return Array.isArray(t) ? t.filter((x): x is string => typeof x === "string") : [];
-  },
-  send: (msg: MulticastMessage) => getMessaging().sendEachForMulticast(msg),
-  async removeTokens(uid: string, dead: string[]) {
-    await pushTokens(uid).set({ tokens: FieldValue.arrayRemove(...dead) }, { merge: true });
-  },
-  log: (msg: string, extra?: Record<string, unknown>) => logger.info(msg, extra),
-};
 const notifyTurn = (p: TurnPush | null) => sendTurnPush(p, pushDeps);
 
 async function withRoom<T>(roomId: string, fn: (tx: Transaction, ref: FirebaseFirestore.DocumentReference, room: Record<string, any>) => Promise<T>) {
@@ -349,6 +353,10 @@ export const sweepRooms = onSchedule("every 1 minutes", async () => {
       tx.update(ref, { status: "abandoned", lastActivity: FieldValue.serverTimestamp() });
       tx.delete(db.collection("roomCodes").doc(room.code));
     }));
+  try {
+    const n = await sweepExpiredInvites(now); // friend invites past expiresAt (TTL policy is the backstop)
+    if (n) logger.info("sweepRooms expired invites", { n });
+  } catch (e) { logger.error("sweepRooms invites failed", e); }
   for (const [status, keepMs] of [["finished", FINISHED_RETENTION_MS], ["abandoned", ABANDONED_RETENTION_MS]] as const) {
     await phase(`delete-${status}`, rooms.where("status", "==", status)
       .where("lastActivity", "<", Timestamp.fromMillis(now - keepMs)).limit(200), (d) =>
@@ -389,9 +397,10 @@ export const deleteOnlineData = onCall(async (req) => {
     await notifyTurn(push);
   }
   await pushTokens(uid).delete();
+  const friends = await deleteFriendData(uid); // username, profile, friend edges, requests, blocks, invites
   await db.collection("users").doc(uid).delete();
   await getAuth().deleteUser(uid);
-  return { ok: true, roomsScrubbed: rooms.size, roomsDeleted };
+  return { ok: true, roomsScrubbed: rooms.size, roomsDeleted, friendsRemoved: friends.friends };
 });
 
 /**
