@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:marge/online/friends_models.dart';
+import 'package:marge/online/server_clock.dart';
 import 'package:marge/ui/widgets/invite_toast.dart';
 
 void main() {
@@ -91,4 +92,57 @@ void main() {
     await t.pump();
     expect(find.text('Room ABC234 · expires in 10 min'), findsOneWidget);
   });
+
+  testWidgets(
+    'server-time offset: device clock 20 min fast still shows a live invite',
+    (t) async {
+      final clock = ServerClock(
+        deviceNow: () => now.add(const Duration(minutes: 20)),
+      );
+      clock.setOffsetForTest(
+        const Duration(minutes: -20),
+      ); // server 20 min behind the device
+      await t.pumpWidget(
+        MaterialApp(
+          builder: (context, child) => InviteToastHost(
+            invites: invites.stream,
+            clock: clock,
+            onJoin: (i) => joined.add(i.id),
+            onDismiss: (i) async => dismissed.add(i.id),
+            child: child!,
+          ),
+          home: const Scaffold(body: Text('home')),
+        ),
+      );
+      invites.add([inv('a', min: 9)]);
+      await t.pump();
+      expect(find.text('Ana invited you to a game'), findsOneWidget);
+      expect(find.text('Room ABC234 · expires in 9 min'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'server-time offset: device clock 20 min slow hides an expired invite',
+    (t) async {
+      final clock = ServerClock(
+        deviceNow: () => now.subtract(const Duration(minutes: 20)),
+      );
+      clock.setOffsetForTest(const Duration(minutes: 20));
+      await t.pumpWidget(
+        MaterialApp(
+          builder: (context, child) => InviteToastHost(
+            invites: invites.stream,
+            clock: clock,
+            onJoin: (i) => joined.add(i.id),
+            onDismiss: (i) async => dismissed.add(i.id),
+            child: child!,
+          ),
+          home: const Scaffold(body: Text('home')),
+        ),
+      );
+      invites.add([inv('old', min: -1)]);
+      await t.pump();
+      expect(find.byKey(const ValueKey('invite-toast-join')), findsNothing);
+    },
+  );
 }

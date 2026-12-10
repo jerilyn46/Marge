@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  cleanDisplayName, INVITE_TTL_MS, inviteId, inviteLive, RATE_LIMITS, rateTake, searchPrefix, usernameMessage, validateUsername,
+  appCheckMode, bucketOf, bucketTake, cleanDisplayName, INVITE_TTL_MS, inviteId, inviteLive, RATE_LIMITS, rateTake, searchPrefix, tombstoneBlocks, USERNAME_COOLDOWN_MS, usernameMessage, validateUsername,
 } from "../src/friends";
 import { invitePushMessage, invitePushText, sendInvitePush, SendResult } from "../src/push";
 
@@ -103,4 +103,44 @@ test("sendInvitePush: no tokens → no send; dead tokens pruned; never throws", 
   assert.deepEqual(removed, [["dead-token"]]);
   assert.deepEqual(await sendInvitePush(p, { ...deps, send: async () => { throw new Error("boom"); } }), { sent: 0, pruned: 0 });
   assert.deepEqual(await sendInvitePush(null, deps), { sent: 0, pruned: 0 });
+});
+
+test("review: fixed-window IP/global buckets", () => {
+  const w = 10 * 60_000;
+  assert.equal(bucketOf(w * 3 + 5, w), 3);
+  assert.equal(bucketOf(w * 4, w), 4, "new window → new bucket");
+  assert.equal(bucketTake(undefined, 3), 1);
+  assert.equal(bucketTake(2, 3), 3);
+  assert.equal(bucketTake(3, 3), null);
+  assert.equal(bucketTake("x", 3), 1);
+});
+
+test("review: released username cooldown — 30 days for others, former owner can reclaim", () => {
+  const day = 24 * 60 * 60_000;
+  assert.equal(USERNAME_COOLDOWN_MS, 30 * day);
+  const t = { uid: "owner", availableAtMs: 1000 + USERNAME_COOLDOWN_MS };
+  assert.equal(tombstoneBlocks(undefined, "other", 1000), false, "no tombstone");
+  assert.equal(tombstoneBlocks(t, "owner", 1000), false, "former owner reclaims");
+  assert.equal(tombstoneBlocks(t, "other", 1000 + 29 * day), true);
+  assert.equal(tombstoneBlocks(t, "other", 1000 + 30 * day), false);
+});
+
+test("review: first-time claims are rate limited", () => {
+  assert.equal(RATE_LIMITS.claim.max, 5);
+  let stamps: number[] = [];
+  for (let i = 0; i < 5; i++) {
+    const next = rateTake(stamps, "claim", 1000 + i);
+    assert.ok(next, `claim ${i + 1} allowed`);
+    stamps = next!;
+  }
+  assert.equal(rateTake(stamps, "claim", 2000), null, "6th claim in 24 h rejected");
+  assert.ok(rateTake(stamps, "claim", 1000 + 25 * 60 * 60_000), "allowed after the window");
+});
+
+test("review: App Check mode defaults to monitor", () => {
+  assert.equal(appCheckMode(undefined), "monitor");
+  assert.equal(appCheckMode(""), "monitor");
+  assert.equal(appCheckMode("garbage"), "monitor");
+  assert.equal(appCheckMode(" Enforce "), "enforce");
+  assert.equal(appCheckMode("off"), "off");
 });
