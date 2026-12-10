@@ -23,6 +23,8 @@ service cloud.firestore {
       allow read: if request.auth != null
         && (resource.data.to == request.auth.uid || resource.data.from == request.auth.uid);
     }
+    // Failed friends cleanups queued by deleteOnlineData for sweepRooms: server-only.
+    match /cleanupFailures/{uid} { allow read, write: if false; }
     // usernames/*, rateLimits/*, pushTokens/*, roomCodes/*: server-only.
     match /{document=**} { allow read, write: if false; }
   }

@@ -18,6 +18,18 @@ async function call(u, name, data = {}) {
   if (j.error) throw new Error(`${name}: ${j.error.status} ${j.error.message}`);
   return j.result;
 }
+/** Callable with an explicit X-Forwarded-For header (per-IP limit checks). */
+async function callXff(u, name, data, xff) {
+  const r = await fetch(`${FN}/${name}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${u.tok}`, "x-forwarded-for": xff }, body: JSON.stringify({ data }) });
+  const j = await r.json();
+  if (j.error) throw new Error(`${name}: ${j.error.status} ${j.error.message}`);
+  return j.result;
+}
+/** Admin write of string/integer fields (bypasses rules). */
+async function adminSet(path, obj) {
+  const fields = Object.fromEntries(Object.entries(obj).map(([k, v]) => [k, typeof v === "number" ? { integerValue: String(v) } : { stringValue: String(v) }]));
+  await fetch(`${FS}/${path}`, { method: "PATCH", headers: { "content-type": "application/json", authorization: "Bearer owner" }, body: JSON.stringify({ fields }) });
+}
 async function fails_(u, name, data, re) {
   try { await call(u, name, data); return false; } catch (e) { return re.test(e.message) ? true : (console.log("   got:", e.message), false); }
 }
@@ -76,17 +88,10 @@ try {
   ok((await adminDoc("usernames/ana_1"))?.uid === D.uid && (await adminDoc("usernameTombstones/ana_1")) === null, "after the cooldown anyone can claim the released name");
   ok((await adminDoc(`publicProfiles/${A.uid}`))?.username === "Ana_2", "publicProfiles holds username");
 
-  // ---- review: first-time claim rate limit (3e) ----
+  // ---- first-time claims: no per-account 'claim' limit (L5: it could never trigger; per-IP below) ----
   const F = await anonU();
   await call(F, "claimUsername", { username: "Fay_1" });
-  ok(((await adminDoc(`rateLimits/${F.uid}`))?.claim ?? []).length === 1, "first-time claim is counted in the per-account 'claim' limit");
-  await fetch(`${FS}/rateLimits/${F.uid}`, { method: "PATCH", headers: { "content-type": "application/json", authorization: "Bearer owner" },
-    body: JSON.stringify({ fields: { claim: { arrayValue: { values: Array.from({ length: 5 }, () => ({ integerValue: String(Date.now()) })) } } } }) });
-  // (F already has a name, so simulate a fresh account whose claim bucket is full)
-  const G = await anonU();
-  await fetch(`${FS}/rateLimits/${G.uid}`, { method: "PATCH", headers: { "content-type": "application/json", authorization: "Bearer owner" },
-    body: JSON.stringify({ fields: { claim: { arrayValue: { values: Array.from({ length: 5 }, () => ({ integerValue: String(Date.now()) })) } } } }) });
-  ok(await fails_(G, "claimUsername", { username: "Gus_1" }, /RESOURCE_EXHAUSTED/), "6th first-time claim in 24 h rejected");
+  ok(!((await adminDoc(`rateLimits/${F.uid}`))?.claim), "first-time claim no longer stamps a per-account 'claim' limit");
   await call(F, "deleteOnlineData");
 
   // ---- search ----
@@ -200,15 +205,15 @@ try {
   ok(/RESOURCE_EXHAUSTED/.test(e1), `per-IP search bucket full (300) → search rejected: ${e1.slice(0, 80)}`);
   const gBucket = Math.floor(Date.now() / (10 * 60e3));
   await fetch(`${FS}/ipRateLimits/search-global-${gBucket}`, { method: "PATCH", headers: { "content-type": "application/json", authorization: "Bearer owner" },
-    body: JSON.stringify({ fields: { count: { integerValue: "20000" } } }) });
+    body: JSON.stringify({ fields: { count: { integerValue: "200000" } } }) });
   const E = await anonU();
   const e2 = await err(call(E, "searchUsers", { q: "ben" }));
-  ok(/RESOURCE_EXHAUSTED/.test(e2), `global search bucket full (20,000) → any account's search rejected: ${e2.slice(0, 80)}`);
+  ok(/RESOURCE_EXHAUSTED/.test(e2), `global search bucket at hard cap (200,000) → any account's search rejected: ${e2.slice(0, 80)}`);
   const rBucket = Math.floor(Date.now() / 3600e3);
   await fetch(`${FS}/ipRateLimits/request-global-${rBucket}`, { method: "PATCH", headers: { "content-type": "application/json", authorization: "Bearer owner" },
-    body: JSON.stringify({ fields: { count: { integerValue: "5000" } } }) });
+    body: JSON.stringify({ fields: { count: { integerValue: "50000" } } }) });
   const e3 = await err(call(E, "sendFriendRequest", { username: "Ben_1" }));
-  ok(/RESOURCE_EXHAUSTED/.test(e3), `global friend-request bucket full → request rejected: ${e3.slice(0, 80)}`);
+  ok(/RESOURCE_EXHAUSTED/.test(e3), `global friend-request bucket at hard cap (50,000) → request rejected: ${e3.slice(0, 80)}`);
   const ipDocs = (await adminList("ipRateLimits")).map((d) => d.id);
   ok(ipDocs.some((d) => d.startsWith("search-ip-")) && !ipDocs.some((d) => /unknown/.test(d)), `IP buckets keyed by hashed client IP: ${ipDocs.join(",")}`);
   for (const d of ipDocs) await fetch(`${FS}/ipRateLimits/${d}`, { method: "DELETE", headers: { authorization: "Bearer owner" } });
@@ -263,6 +268,54 @@ try {
   ok(await fails_(H, "deleteOnlineData", {}, /UNAUTHENTICATED.*deleted/), "old token can't re-run delete");
   ok((await adminDoc("usernames/hal_2")) === null, "nothing recreated by the old token");
   ok((await err(call(B, "getServerTime"))) === "ok", "live accounts unaffected");
+  // ---- M1b: per-IP bucket keyed on the RIGHTMOST X-Forwarded-For hop ----
+  const ipKey = (ip) => createHash("sha256").update(ip).digest("hex").slice(0, 24);
+  const sBucket = Math.floor(Date.now() / (10 * 60_000));
+  await callXff(B, "searchUsers", { q: "ben" }, "1.1.1.1, 203.0.113.9");
+  await callXff(B, "searchUsers", { q: "ben" }, "2.2.2.2, 203.0.113.9");
+  const realDoc = await adminDoc(`ipRateLimits/search-ip-${ipKey("203.0.113.9")}-${sBucket}`);
+  ok(realDoc?.count === 2, `spoofed first hops share the real (rightmost) IP's bucket (count ${realDoc?.count})`);
+  ok(!(await adminDoc(`ipRateLimits/search-ip-${ipKey("1.1.1.1")}-${sBucket}`)) && !(await adminDoc(`ipRateLimits/search-ip-${ipKey("2.2.2.2")}-${sBucket}`)), "no bucket created for spoofed first hops");
+  // ---- N1: a call rejected per IP doesn't charge the global bucket ----
+  await adminSet(`ipRateLimits/search-ip-${ipKey("203.0.113.9")}-${sBucket}`, { count: 300 });
+  const gBefore = (await adminDoc(`ipRateLimits/search-global-${sBucket}`))?.count ?? 0;
+  ok(/RESOURCE_EXHAUSTED/.test(await err(callXff(B, "searchUsers", { q: "ben" }, "203.0.113.9"))), "per-IP full → rejected");
+  ok(((await adminDoc(`ipRateLimits/search-global-${sBucket}`))?.count ?? 0) === gBefore, "IP-rejected search not counted globally");
+  await adminSet(`ipRateLimits/search-global-${sBucket}`, { count: 20_000 });
+  ok((await err(callXff(B, "searchUsers", { q: "ben" }, "203.0.113.10"))) === "ok", "global soft cap (20,000) reached → still allowed (logged)");
+  await adminSet(`ipRateLimits/search-global-${sBucket}`, { count: 200_000 });
+  ok(/RESOURCE_EXHAUSTED/.test(await err(callXff(B, "searchUsers", { q: "ben" }, "203.0.113.11"))), "global hard cap (200,000) → rejected");
+  // ---- L5: first-time claims limited per IP; renames unaffected ----
+  const cBucket = Math.floor(Date.now() / (60 * 60_000));
+  const J = await anonU(), K = await anonU();
+  await callXff(J, "claimUsername", { username: "Jo_1" }, "6.6.6.6, 203.0.113.20");
+  ok((await adminDoc(`ipRateLimits/claim-ip-${ipKey("203.0.113.20")}-${cBucket}`))?.count === 1, "first claim charges the per-IP claim bucket");
+  await adminSet(`ipRateLimits/claim-ip-${ipKey("203.0.113.20")}-${cBucket}`, { count: 30 });
+  ok(/RESOURCE_EXHAUSTED/.test(await err(callXff(K, "claimUsername", { username: "Kay_1" }, "7.7.7.7, 203.0.113.20"))), "31st first claim from one IP in the hour → rejected");
+  ok((await err(callXff(J, "claimUsername", { username: "Jo_2" }, "203.0.113.20"))) === "ok", "rename from the same IP still allowed (per-account rename limit)");
+  ok((await err(callXff(K, "claimUsername", { username: "Kay_1" }, "203.0.113.21"))) === "ok", "first claim from another IP allowed");
+  await call(J, "deleteOnlineData"); await call(K, "deleteOnlineData");
+  for (const d of (await adminList("ipRateLimits")).map((x) => x.id)) await fetch(`${FS}/ipRateLimits/${d}`, { method: "DELETE", headers: { authorization: "Bearer owner" } });
+  // ---- cleanupFailures: server-only; sweepRooms' retryCleanupFailures finishes a failed friends cleanup ----
+  const Z = "zz_cleanup_uid";
+  await adminSet(`cleanupFailures/${Z}`, { uid: Z, kind: "friends", error: "seeded", attempts: 2 });
+  ok((await clientGet(B, `cleanupFailures/${Z}`)) === 403 && (await clientWrite(B, `cleanupFailures/${B.uid}`)) === 403, "clients can't read or write cleanupFailures");
+  await adminSet(`users/${Z}/friends/${B.uid}`, { uid: B.uid, username: "Ben_1" });
+  await adminSet(`users/${B.uid}/friends/${Z}`, { uid: Z, username: "Zed_1" });
+  await adminSet(`publicProfiles/${Z}`, { username: "Zed_1", usernameLower: "zed_1", displayName: "" });
+  await adminSet("usernames/zed_1", { uid: Z });
+  {
+    const { initializeApp, getApps } = await import("firebase-admin/app");
+    if (!getApps().length) initializeApp({ projectId: P });
+    const { createRequire } = await import("node:module");
+    const fa = createRequire(import.meta.url)("../lib/friendsApi.js");
+    const fixed = await fa.retryCleanupFailures();
+    ok(fixed >= 1, `retryCleanupFailures fixed ${fixed}`);
+  }
+  ok(!(await adminDoc(`cleanupFailures/${Z}`)), "cleanupFailures doc deleted after a successful retry");
+  ok(!(await adminDoc(`users/${B.uid}/friends/${Z}`)) && !(await adminDoc(`publicProfiles/${Z}`)) && !(await adminDoc("usernames/zed_1")) && (await adminList(`users/${Z}/friends`)).length === 0,
+    "retried cleanup removed the leftover friend edge, profile and username");
+  ok((await adminDoc("usernameTombstones/zed_1"))?.uid === Z, "retried cleanup tombstoned the username (30 days)");
   await call(B, "deleteOnlineData"); await call(D, "deleteOnlineData");
   for (const c of ["publicProfiles"]) for (const d of await adminList(c)) if (d.id.startsWith("pg_")) await fetch(`${FS}/${c}/${d.id}`, { method: "DELETE", headers: { authorization: "Bearer owner" } });
   ok((await adminList("invites")).length === 0 && (await adminList("publicProfiles")).length === 0 && (await adminList("usernames")).length === 0,

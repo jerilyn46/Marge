@@ -261,17 +261,16 @@ class _OnlineLobbyScreenState extends State<OnlineLobbyScreen> {
           maxLength: 6,
           decoration: const InputDecoration(labelText: 'Room code'),
         ),
-        OutlinedButton(
-          onPressed: _rooms == null || _busy
-              ? null
-              : () => _run(
-                  (r) => r.joinByCode(
-                    _code.text,
-                    displayName: _name,
-                    clientGemClaim: widget.gemClaim,
-                  ),
-                ),
-          child: const Text('JOIN BY CODE'),
+        JoinByCodeButton(
+          code: _code,
+          enabled: _rooms != null && !_busy,
+          onJoin: (code) => _run(
+            (r) => r.joinByCode(
+              code,
+              displayName: _name,
+              clientGemClaim: widget.gemClaim,
+            ),
+          ),
         ),
         const SizedBox(height: 32),
         TextButton(
@@ -395,4 +394,33 @@ class PushOffHint extends StatelessWidget {
           )
         : const SizedBox.shrink(),
   );
+}
+
+/// "JOIN BY CODE": disabled until a room code is typed (blank or spaces never
+/// reach the server). Passes the trimmed code.
+class JoinByCodeButton extends StatelessWidget {
+  const JoinByCodeButton({
+    super.key,
+    required this.code,
+    required this.enabled,
+    required this.onJoin,
+  });
+
+  final TextEditingController code;
+  final bool enabled;
+  final void Function(String code) onJoin;
+
+  @override
+  Widget build(BuildContext context) =>
+      ValueListenableBuilder<TextEditingValue>(
+        valueListenable: code,
+        builder: (context, v, _) {
+          final c = v.text.trim();
+          return OutlinedButton(
+            key: const ValueKey('lobby-join-by-code'),
+            onPressed: enabled && c.isNotEmpty ? () => onJoin(c) : null,
+            child: const Text('JOIN BY CODE'),
+          );
+        },
+      );
 }

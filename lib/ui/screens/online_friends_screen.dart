@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../online/auth_service.dart';
 import '../../online/friends_api.dart';
@@ -11,6 +12,7 @@ import '../../online/online_errors.dart';
 import '../../online/room_models.dart';
 import '../../online/room_service.dart';
 import '../../online/username_rules.dart';
+import '../legal_links.dart';
 import '../widgets/google_account_card.dart';
 import 'online_lobby_screen.dart';
 
@@ -28,6 +30,7 @@ class OnlineFriendsScreen extends StatefulWidget {
     this.openRoom,
     this.googleLink,
     this.showGoogleCard,
+    this.launchMail,
   });
 
   final String displayName;
@@ -46,6 +49,10 @@ class OnlineFriendsScreen extends StatefulWidget {
   /// (null = the MARGE_GOOGLE_LINK flag and the real service).
   final GoogleLinkService? googleLink;
   final bool? showGoogleCard;
+
+  /// Opens a mailto: link; returns false when no email app handled it.
+  /// Test seam; null = url_launcher.
+  final Future<bool> Function(Uri uri)? launchMail;
 
   @override
   State<OnlineFriendsScreen> createState() => _OnlineFriendsScreenState();
@@ -289,6 +296,32 @@ class _OnlineFriendsScreenState extends State<OnlineFriendsScreen> {
     if (_hits != null) await _runSearch();
   }
 
+  /// "Report username": opens an email to support with the reported name and
+  /// the reporter's own username (or uid). No server call.
+  Future<void> _report(String name) async {
+    final reported = name.isEmpty ? 'Player' : name;
+    final uri = reportUsernameUri(
+      reported: reported,
+      reporter: (_me?.username.isNotEmpty ?? false)
+          ? _me!.username
+          : 'uid ${_uid ?? 'unknown'}',
+    );
+    var ok = false;
+    try {
+      ok =
+          await (widget.launchMail ??
+              (u) => launchUrl(u, mode: LaunchMode.externalApplication))(uri);
+    } catch (_) {
+      ok = false;
+    }
+    if (!ok && mounted) {
+      _toast(
+        'No email app found. To report $reported, email '
+        '${LegalLinks.supportEmail}.',
+      );
+    }
+  }
+
   Future<void> _remove(FriendEntry f) async {
     if (!await _confirm(
       'Remove ${f.username}?',
@@ -448,7 +481,22 @@ class _OnlineFriendsScreenState extends State<OnlineFriendsScreen> {
       contentPadding: EdgeInsets.zero,
       title: Text(h.username),
       subtitle: h.displayName.isEmpty ? null : Text(h.displayName),
-      trailing: trailing,
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          trailing,
+          PopupMenuButton<String>(
+            key: ValueKey('friends-hit-menu-${h.username}'),
+            tooltip: 'More',
+            onSelected: (v) =>
+                v == 'report' ? _report(h.username) : _block(name: h.username),
+            itemBuilder: (_) => const [
+              PopupMenuItem(value: 'block', child: Text('Block')),
+              PopupMenuItem(value: 'report', child: Text('Report username')),
+            ],
+          ),
+        ],
+      ),
       onLongPress: () => _block(name: h.username),
     );
   }
@@ -520,12 +568,16 @@ class _OnlineFriendsScreenState extends State<OnlineFriendsScreen> {
       PopupMenuButton<String>(
         key: ValueKey('friends-menu-${f.uid}'),
         tooltip: 'More',
-        onSelected: (v) =>
-            v == 'remove' ? _remove(f) : _block(uid: f.uid, name: f.username),
+        onSelected: (v) => switch (v) {
+          'remove' => _remove(f),
+          'report' => _report(f.username),
+          _ => _block(uid: f.uid, name: f.username),
+        },
         itemBuilder: (_) => [
           if (removable)
             const PopupMenuItem(value: 'remove', child: Text('Remove friend')),
           const PopupMenuItem(value: 'block', child: Text('Block')),
+          const PopupMenuItem(value: 'report', child: Text('Report username')),
         ],
       );
 
@@ -590,6 +642,21 @@ class _OnlineFriendsScreenState extends State<OnlineFriendsScreen> {
 }
 
 /// A plain-text failure from the friends UI itself (not the server).
+/// mailto: link for "Report username". Spaces are %20 (not '+', which some
+/// mail apps show literally), so the subject/body are encoded by hand.
+Uri reportUsernameUri({required String reported, required String reporter}) {
+  final subject = 'Marge: report username $reported';
+  final body =
+      'Reported username: $reported\n'
+      'Reported by: $reporter\n'
+      'Reason: \n';
+  return Uri.parse(
+    'mailto:${LegalLinks.supportEmail}'
+    '?subject=${Uri.encodeComponent(subject)}'
+    '&body=${Uri.encodeComponent(body)}',
+  );
+}
+
 class FriendsUiException implements Exception {
   const FriendsUiException(this.message);
   final String message;

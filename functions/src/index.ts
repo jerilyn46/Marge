@@ -13,9 +13,9 @@ import {
 } from "./engine";
 import { mergeTokens, sendTurnPush, TurnPush, turnPushRecipient, TurnSnap, turnSnap, validToken } from "./push";
 import { pushDeps, pushTokens } from "./pushWiring";
-import { deleteFriendData, sweepExpiredInvites, sweepFriendsExpiry, takeInvite } from "./friendsApi";
+import { deleteFriendDataOrRecord, retryCleanupFailures, sweepExpiredInvites, sweepFriendsExpiry, takeInvite } from "./friendsApi";
 export * from "./friendsApi";
-import { ABANDONED_RETENTION_MS, FINISHED_RETENTION_MS, scrubRoom, settleFinishedPot, sweepAction } from "./rooms";
+import { ABANDONED_RETENTION_MS, cleanRoomCode, FINISHED_RETENTION_MS, scrubRoom, settleFinishedPot, sweepAction } from "./rooms";
 import { logger } from "firebase-functions";
 import { HttpsError, onCall, CallableRequest } from "firebase-functions/v2/https";
 import { markAccountDeleted, uidOfChecked } from "./authGuard";
@@ -104,7 +104,8 @@ async function joinTx(tx: Transaction, roomId: string, uid: string, displayName:
 
 export const joinRoom = onCall(async (req) => {
   const uid = await uidOfChecked(req);
-  const code = String(req.data?.code ?? "").toUpperCase();
+  const code = cleanRoomCode(req.data?.code);
+  if (!code) throw new HttpsError("not-found", "No room with that code"); // blank/whitespace: not internal
   const codeSnap = await db.collection("roomCodes").doc(code).get();
   if (!codeSnap.exists) throw new HttpsError("not-found", "No room with that code");
   const roomId = codeSnap.data()!.roomId as string;
@@ -356,6 +357,10 @@ export const sweepRooms = onSchedule("every 1 minutes", async () => {
     const f = await sweepFriendsExpiry(now); // username tombstones past cooldown, old IP-limit buckets
     if (f) logger.info("sweepRooms expired friends docs", { n: f });
   } catch (e) { logger.error("sweepRooms invites failed", e); }
+  try {
+    const c = await retryCleanupFailures(); // queued friends cleanups from deleteOnlineData
+    if (c) logger.info("sweepRooms retried friends cleanups", { n: c });
+  } catch (e) { logger.error("FRIENDS_CLEANUP_FAILED: sweepRooms cleanupFailures query failed", e); }
   for (const [status, keepMs] of [["finished", FINISHED_RETENTION_MS], ["abandoned", ABANDONED_RETENTION_MS]] as const) {
     await phase(`delete-${status}`, rooms.where("status", "==", status)
       .where("lastActivity", "<", Timestamp.fromMillis(now - keepMs)).limit(200), (d) =>
@@ -396,14 +401,10 @@ export const deleteOnlineData = onCall(async (req) => {
     await notifyTurn(push);
   }
   await pushTokens(uid).delete();
-  // Best effort: a friends-cleanup failure must not stop the account deletion
-  // (rooms are already scrubbed above; the Auth user is deleted below).
-  let friends = { friends: 0, requests: 0 };
-  try {
-    friends = await deleteFriendData(uid);
-  } catch (e) {
-    logger.error("deleteOnlineData friends cleanup failed", { error: String((e as Error)?.message ?? e) });
-  }
+  // A friends-cleanup failure must not stop the account deletion (rooms are
+  // already scrubbed above; the Auth user is deleted below): one retry, then
+  // cleanupFailures/{uid} + FRIENDS_CLEANUP_FAILED log, retried by sweepRooms.
+  const friends = await deleteFriendDataOrRecord(uid);
   await db.collection("users").doc(uid).delete();
   await markAccountDeleted(uid); // deletedAccounts marker + revoke refresh tokens + delete Auth user (L7)
   return { ok: true, roomsScrubbed: rooms.size, roomsDeleted, friendsRemoved: friends.friends };

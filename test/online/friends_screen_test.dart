@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:marge/online/friends_api.dart';
 import 'package:marge/online/friends_models.dart';
+import 'package:marge/online/online_flags.dart';
 import 'package:marge/online/google_link.dart';
 import 'package:marge/ui/screens/online_friends_screen.dart';
 import 'package:marge/ui/widgets/google_account_card.dart';
@@ -98,11 +99,15 @@ void main() {
   late FakeFriendsApi api;
   late List<String> opened;
   late List<String> lobbyAsked;
+  late List<Uri> mailed;
+  late bool mailOk;
 
   setUp(() {
     api = FakeFriendsApi();
     opened = [];
     lobbyAsked = [];
+    mailed = [];
+    mailOk = true;
   });
 
   Future<void> pumpScreen(WidgetTester t) async {
@@ -118,6 +123,10 @@ void main() {
             return 'room1';
           },
           openRoom: (_, id) => opened.add(id),
+          launchMail: (u) async {
+            mailed.add(u);
+            return mailOk;
+          },
         ),
       ),
     );
@@ -206,6 +215,65 @@ void main() {
     await t.tap(find.byKey(const ValueKey('friends-confirm')));
     await t.pumpAndSettle();
     expect(api.calls, ['block:uAna']);
+  });
+
+  testWidgets('Report username: friend menu opens an email to support', (
+    t,
+  ) async {
+    api.profile.value = const MyProfile(username: 'Jeri_46');
+    api.friends.value = const [ana];
+    await pumpScreen(t);
+    await t.tap(find.byKey(const ValueKey('friends-menu-uAna')));
+    await t.pumpAndSettle();
+    expect(find.text('Block'), findsOneWidget, reason: 'next to Block');
+    await t.tap(find.text('Report username'));
+    await t.pumpAndSettle();
+    expect(mailed, hasLength(1));
+    final u = mailed.single;
+    expect(u.scheme, 'mailto');
+    expect(u.path, 'jerilyn46@gmail.com');
+    expect(u.queryParameters['subject'], 'Marge: report username Ana_2');
+    expect(
+      u.queryParameters['body'],
+      'Reported username: Ana_2\nReported by: Jeri_46\nReason: \n',
+    );
+    expect(u.toString(), isNot(contains('+')), reason: 'spaces as %20');
+    expect(api.calls, isEmpty, reason: 'no server call, no block');
+  });
+
+  testWidgets('Report username: requests and search results; toast if no '
+      'email app', (t) async {
+    mailOk = false;
+    api.profile.value = const MyProfile(username: 'Jeri_46');
+    api.requests.value = const [FriendRequest(ben, RequestDirection.incoming)];
+    api.hits = const [UserHit(username: 'Cat_1', displayName: 'Cat')];
+    await pumpScreen(t);
+    await t.tap(find.byKey(const ValueKey('friends-menu-uBen')));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Report username'));
+    await t.pumpAndSettle();
+    expect(
+      mailed.single.queryParameters['subject'],
+      'Marge: report username Ben_1',
+    );
+    expect(
+      find.text(
+        'No email app found. To report Ben_1, email jerilyn46@gmail.com.',
+      ),
+      findsOneWidget,
+    );
+    await t.enterText(find.byKey(const ValueKey('friends-search')), 'cat');
+    await t.tap(find.byKey(const ValueKey('friends-search-go')));
+    await t.pumpAndSettle();
+    await t.tap(find.byKey(const ValueKey('friends-hit-menu-Cat_1')));
+    await t.pumpAndSettle();
+    expect(find.text('Block'), findsOneWidget);
+    await t.tap(find.text('Report username'));
+    await t.pumpAndSettle();
+    expect(
+      mailed.last.queryParameters['subject'],
+      'Marge: report username Cat_1',
+    );
   });
 
   testWidgets('requests: accept / decline incoming, cancel outgoing', (
@@ -307,9 +375,12 @@ void main() {
   testWidgets(
     'Google card: off by default; on, a switch reloads for the new uid',
     (t) async {
-      // flag off (default): no card
+      // No card unless MARGE_GOOGLE_LINK is compiled in (off by default).
       await pumpScreen(t);
-      expect(find.byType(GoogleAccountCard), findsNothing);
+      expect(
+        find.byType(GoogleAccountCard),
+        kGoogleLinkEnabled ? findsOneWidget : findsNothing,
+      );
 
       final auth = FakeAuth(uid: 'me')
         ..owners['tok-1'] = ('saved', 'jerilyn46@gmail.com');
