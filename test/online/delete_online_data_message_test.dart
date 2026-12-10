@@ -19,4 +19,14 @@ void main() {
       'cannot be undone.',
     );
   });
+
+  test('Google link on → also says the Google link is removed', () {
+    final m = deleteOnlineDataMessage(friends: true, google: true);
+    expect(m, contains('that link is removed too'));
+    expect(m, contains('held for 30 days'));
+    expect(
+      deleteOnlineDataMessage(friends: false, google: false),
+      isNot(contains('Google')),
+    );
+  });
 }

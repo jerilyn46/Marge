@@ -6,11 +6,14 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../online/auth_service.dart';
 import '../../online/friends_api.dart';
 import '../../online/friends_models.dart';
+import '../../online/google_link.dart';
+import '../../online/online_flags.dart';
 import '../../online/online_errors.dart';
 import '../../online/room_models.dart';
 import '../../online/room_service.dart';
 import '../../online/username_rules.dart';
 import '../legal_links.dart';
+import '../widgets/google_account_card.dart';
 import 'online_lobby_screen.dart';
 
 /// Online friends (behind kFriendsEnabled): pick a username, find players,
@@ -25,6 +28,8 @@ class OnlineFriendsScreen extends StatefulWidget {
     this.signIn,
     this.lobbyFor,
     this.openRoom,
+    this.googleLink,
+    this.showGoogleCard,
     this.launchMail,
   });
 
@@ -39,6 +44,11 @@ class OnlineFriendsScreen extends StatefulWidget {
   /// 4-seat room. Returns the room id.
   final Future<String> Function(String uid)? lobbyFor;
   final void Function(BuildContext context, String roomId)? openRoom;
+
+  /// Test seams for the optional "Save your online account" card
+  /// (null = the MARGE_GOOGLE_LINK flag and the real service).
+  final GoogleLinkService? googleLink;
+  final bool? showGoogleCard;
 
   /// Opens a mailto: link; returns false when no email app handled it.
   /// Test seam; null = url_launcher.
@@ -110,6 +120,29 @@ class _OnlineFriendsScreenState extends State<OnlineFriendsScreen> {
       }
     });
     if (uid != null) _listen(uid);
+  }
+
+  /// The online uid changed (Google switch / sign-out): drop everything that
+  /// belonged to the old account and sign in again.
+  Future<void> _reinit() async {
+    for (final s in _subs) {
+      unawaited(s.cancel());
+    }
+    _subs.clear();
+    if (!mounted) return;
+    setState(() {
+      _busy = true;
+      _uid = null;
+      _error = null;
+      _profileLoaded = false;
+      _me = null;
+      _friendsList = null;
+      _requestList = const [];
+      _blockList = const [];
+      _hits = null;
+      _searchNote = null;
+    });
+    await _init();
   }
 
   @override
@@ -275,8 +308,9 @@ class _OnlineFriendsScreenState extends State<OnlineFriendsScreen> {
     );
     var ok = false;
     try {
-      ok = await (widget.launchMail ??
-          (u) => launchUrl(u, mode: LaunchMode.externalApplication))(uri);
+      ok =
+          await (widget.launchMail ??
+              (u) => launchUrl(u, mode: LaunchMode.externalApplication))(uri);
     } catch (_) {
       ok = false;
     }
@@ -305,33 +339,49 @@ class _OnlineFriendsScreenState extends State<OnlineFriendsScreen> {
     final uid = _uid;
     return Scaffold(
       appBar: AppBar(title: const Text('Online friends')),
-      body: Padding(
-        padding: const EdgeInsets.all(20),
-        child: uid == null
-            ? ListView(
-                children: [
-                  if (_busy) const LinearProgressIndicator(),
-                  if (_error != null)
-                    Text(
-                      _error!,
-                      style: const TextStyle(color: Colors.redAccent),
-                    ),
-                ],
-              )
-            : !_profileLoaded
-            ? const Center(child: CircularProgressIndicator())
-            : _me == null
-            ? ListView(
-                children: [
-                  UsernamePrompt(
-                    suggestion: UsernameRules.suggestFrom(widget.displayName),
-                    displayName: widget.displayName,
-                    api: _api,
-                  ),
-                ],
-              )
-            : _signedIn(uid, _me!),
+      body: Column(
+        children: [
+          if (widget.showGoogleCard ?? kGoogleLinkEnabled)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+              child: GoogleAccountCard(
+                service: widget.googleLink,
+                onAccountChanged: _reinit,
+              ),
+            ),
+          Expanded(child: _body(uid)),
+        ],
       ),
+    );
+  }
+
+  Widget _body(String? uid) {
+    return Padding(
+      padding: const EdgeInsets.all(20),
+      child: uid == null
+          ? ListView(
+              children: [
+                if (_busy) const LinearProgressIndicator(),
+                if (_error != null)
+                  Text(
+                    _error!,
+                    style: const TextStyle(color: Colors.redAccent),
+                  ),
+              ],
+            )
+          : !_profileLoaded
+          ? const Center(child: CircularProgressIndicator())
+          : _me == null
+          ? ListView(
+              children: [
+                UsernamePrompt(
+                  suggestion: UsernameRules.suggestFrom(widget.displayName),
+                  displayName: widget.displayName,
+                  api: _api,
+                ),
+              ],
+            )
+          : _signedIn(uid, _me!),
     );
   }
 
@@ -438,9 +488,8 @@ class _OnlineFriendsScreenState extends State<OnlineFriendsScreen> {
           PopupMenuButton<String>(
             key: ValueKey('friends-hit-menu-${h.username}'),
             tooltip: 'More',
-            onSelected: (v) => v == 'report'
-                ? _report(h.username)
-                : _block(name: h.username),
+            onSelected: (v) =>
+                v == 'report' ? _report(h.username) : _block(name: h.username),
             itemBuilder: (_) => const [
               PopupMenuItem(value: 'block', child: Text('Block')),
               PopupMenuItem(value: 'report', child: Text('Report username')),

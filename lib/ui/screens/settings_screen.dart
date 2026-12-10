@@ -11,6 +11,7 @@ import '../../services/settings_service.dart';
 import '../legal_links.dart';
 import '../theme/marge_theme.dart';
 import 'terms_screen.dart';
+import '../widgets/google_account_card.dart';
 import '../widgets/remove_ads_sheet.dart';
 
 class SettingsScreen extends ConsumerStatefulWidget {
@@ -145,6 +146,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 fallback: LegalLinks.supportEmail,
               ),
             ),
+            if (kGoogleLinkEnabled) const GoogleAccountCard(),
             if (kOnlineInviteEnabled) const DeleteOnlineDataTile(),
             const SizedBox(height: 24),
             // Long-press the version for the dice-lock breadcrumbs (support).
