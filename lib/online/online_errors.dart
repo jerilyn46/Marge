@@ -95,6 +95,9 @@ class OnlineErrors {
         return 'The table just changed. Try again.';
       case 'already-exists':
         if (m.contains('username taken')) return 'That username is taken.';
+        if (m.contains('recently released')) {
+          return 'That username was recently released by another player. Try another.';
+        }
         if (m.contains('friend already at this table')) {
           return 'Your friend is already at this table.';
         }

@@ -42,7 +42,10 @@ void main() {
     'render fills the date, or drops the line when no date (fail closed)',
     () {
       final raw = File(TermsScreen.assetPath).readAsStringSync();
-      final filled = TermsScreen.render(raw, effectiveDate: 'November 15, 2026');
+      final filled = TermsScreen.render(
+        raw,
+        effectiveDate: 'November 15, 2026',
+      );
       expect(filled, contains('Effective date: November 15, 2026'));
       expect(filled, isNot(contains('{{')));
 

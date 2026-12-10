@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../online/friends_models.dart';
+import '../../online/server_clock.dart';
 
 /// In-app "X invited you to a game" card over every screen (friends builds
 /// only). Shows the newest live invite; JOIN seats you via [onJoin], NOT NOW
@@ -15,14 +16,20 @@ class InviteToastHost extends StatefulWidget {
     required this.invites,
     required this.onJoin,
     required this.onDismiss,
-    this.now = DateTime.now,
+    this.now,
+    this.clock,
   });
 
   final Widget child;
   final Stream<List<GameInvite>> invites;
   final void Function(GameInvite invite) onJoin;
   final Future<void> Function(GameInvite invite) onDismiss;
-  final DateTime Function() now;
+
+  /// Test override. Default: [ServerClock.instance] (server-corrected time).
+  final DateTime Function()? now;
+  final ServerClock? clock;
+
+  ServerClock get _clock => clock ?? ServerClock.instance;
 
   @override
   State<InviteToastHost> createState() => _InviteToastHostState();
@@ -41,6 +48,11 @@ class _InviteToastHostState extends State<InviteToastHost> {
       (l) => setState(() => _all = l),
       onError: (Object _) {},
     );
+    if (widget.now == null) {
+      widget._clock.sync().then((_) {
+        if (mounted) setState(() {});
+      });
+    }
     // Re-check expiry so a stale invite disappears without a new snapshot.
     _tick = Timer.periodic(const Duration(seconds: 15), (_) {
       if (mounted && _all.isNotEmpty) setState(() {});
@@ -54,10 +66,12 @@ class _InviteToastHostState extends State<InviteToastHost> {
     super.dispose();
   }
 
+  DateTime _now() => widget.now?.call() ?? widget._clock.now();
+
   GameInvite? get _current {
     final live = GameInvite.live(
       _all.where((i) => !_hidden.contains('${i.id}@${i.expiresAt}')),
-      widget.now(),
+      _now(),
     );
     return live.isEmpty ? null : live.first;
   }
@@ -81,7 +95,7 @@ class _InviteToastHostState extends State<InviteToastHost> {
                 key: ValueKey('invite-toast-${inv.id}'),
                 invite: inv,
                 minutesLeft: inv.expiresAt
-                    .difference(widget.now())
+                    .difference(_now())
                     .inMinutes
                     .clamp(0, 10),
                 onJoin: () {

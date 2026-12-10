@@ -25,7 +25,13 @@ void main() {
         'round': 1,
         'status': 'playing',
         'seats': [
-          {'index': 0, 'kind': 'host', 'uid': 'a', 'bank': 88, 'eliminated': false},
+          {
+            'index': 0,
+            'kind': 'host',
+            'uid': 'a',
+            'bank': 88,
+            'eliminated': false,
+          },
           {'index': 1, 'kind': 'bot', 'bank': 90, 'eliminated': false},
         ],
         'turn': {

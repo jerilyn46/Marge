@@ -15,9 +15,15 @@ void main() {
     });
 
     test('weekend SKU is not queried at cold-start bootstrap', () {
-      expect(GemPack.bootstrapProductIds, isNot(contains('marge_gems_weekend')));
-      expect(GemPack.bootstrapProductIds,
-          {'marge_gems_small', 'marge_gems_medium', 'marge_gems_large'});
+      expect(
+        GemPack.bootstrapProductIds,
+        isNot(contains('marge_gems_weekend')),
+      );
+      expect(GemPack.bootstrapProductIds, {
+        'marge_gems_small',
+        'marge_gems_medium',
+        'marge_gems_large',
+      });
     });
 
     // Oct 2026 (MDT, UTC-6): Mon 26 .. Sun Nov 1.

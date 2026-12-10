@@ -161,12 +161,26 @@ class _MargeAppState extends ConsumerState<MargeApp>
   final FriendsApi _friendsApi = FirebaseFriendsApi();
   Stream<List<GameInvite>>? _invites;
 
+  GameInvite? _pendingJoin;
+
   /// Invite toast JOIN: the lobby seats me from the invite (same checks as a
   /// room code) and goes straight to the match once the host starts.
+  /// If settings aren't loaded yet (cold start), remember the invite and open
+  /// it as soon as they are, instead of silently doing nothing.
   void _joinInvite(GameInvite invite) {
+    _pendingJoin = invite;
+    _openPendingJoin();
+  }
+
+  void _openPendingJoin() {
+    final invite = _pendingJoin;
+    if (invite == null || !mounted) return;
     final nav = margeNavigatorKey.currentState;
     final settings = ref.read(settingsProvider);
-    if (nav == null || !settings.loaded || !settings.hasUsername) return;
+    if (nav == null || !settings.loaded) return; // retried when settings load
+    // No table name yet: the username gate is showing; open after it.
+    if (!settings.hasUsername) return;
+    _pendingJoin = null;
     final name = settings.playerName;
     nav.push<void>(
       MaterialPageRoute(
@@ -207,6 +221,9 @@ class _MargeAppState extends ConsumerState<MargeApp>
   @override
   Widget build(BuildContext context) {
     final settings = ref.watch(settingsProvider);
+    if (kFriendsEnabled && _pendingJoin != null && settings.loaded) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _openPendingJoin());
+    }
     final Widget home;
     if (!settings.loaded) {
       home = const Scaffold(body: Center(child: CircularProgressIndicator()));
