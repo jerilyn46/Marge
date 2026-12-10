@@ -5,10 +5,13 @@ import 'package:flutter/material.dart';
 import '../../online/auth_service.dart';
 import '../../online/friends_api.dart';
 import '../../online/friends_models.dart';
+import '../../online/google_link.dart';
+import '../../online/online_flags.dart';
 import '../../online/online_errors.dart';
 import '../../online/room_models.dart';
 import '../../online/room_service.dart';
 import '../../online/username_rules.dart';
+import '../widgets/google_account_card.dart';
 import 'online_lobby_screen.dart';
 
 /// Online friends (behind kFriendsEnabled): pick a username, find players,
@@ -23,6 +26,8 @@ class OnlineFriendsScreen extends StatefulWidget {
     this.signIn,
     this.lobbyFor,
     this.openRoom,
+    this.googleLink,
+    this.showGoogleCard,
   });
 
   final String displayName;
@@ -36,6 +41,11 @@ class OnlineFriendsScreen extends StatefulWidget {
   /// 4-seat room. Returns the room id.
   final Future<String> Function(String uid)? lobbyFor;
   final void Function(BuildContext context, String roomId)? openRoom;
+
+  /// Test seams for the optional "Save your online account" card
+  /// (null = the MARGE_GOOGLE_LINK flag and the real service).
+  final GoogleLinkService? googleLink;
+  final bool? showGoogleCard;
 
   @override
   State<OnlineFriendsScreen> createState() => _OnlineFriendsScreenState();
@@ -103,6 +113,29 @@ class _OnlineFriendsScreenState extends State<OnlineFriendsScreen> {
       }
     });
     if (uid != null) _listen(uid);
+  }
+
+  /// The online uid changed (Google switch / sign-out): drop everything that
+  /// belonged to the old account and sign in again.
+  Future<void> _reinit() async {
+    for (final s in _subs) {
+      unawaited(s.cancel());
+    }
+    _subs.clear();
+    if (!mounted) return;
+    setState(() {
+      _busy = true;
+      _uid = null;
+      _error = null;
+      _profileLoaded = false;
+      _me = null;
+      _friendsList = null;
+      _requestList = const [];
+      _blockList = const [];
+      _hits = null;
+      _searchNote = null;
+    });
+    await _init();
   }
 
   @override
@@ -273,33 +306,49 @@ class _OnlineFriendsScreenState extends State<OnlineFriendsScreen> {
     final uid = _uid;
     return Scaffold(
       appBar: AppBar(title: const Text('Online friends')),
-      body: Padding(
-        padding: const EdgeInsets.all(20),
-        child: uid == null
-            ? ListView(
-                children: [
-                  if (_busy) const LinearProgressIndicator(),
-                  if (_error != null)
-                    Text(
-                      _error!,
-                      style: const TextStyle(color: Colors.redAccent),
-                    ),
-                ],
-              )
-            : !_profileLoaded
-            ? const Center(child: CircularProgressIndicator())
-            : _me == null
-            ? ListView(
-                children: [
-                  UsernamePrompt(
-                    suggestion: UsernameRules.suggestFrom(widget.displayName),
-                    displayName: widget.displayName,
-                    api: _api,
-                  ),
-                ],
-              )
-            : _signedIn(uid, _me!),
+      body: Column(
+        children: [
+          if (widget.showGoogleCard ?? kGoogleLinkEnabled)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+              child: GoogleAccountCard(
+                service: widget.googleLink,
+                onAccountChanged: _reinit,
+              ),
+            ),
+          Expanded(child: _body(uid)),
+        ],
       ),
+    );
+  }
+
+  Widget _body(String? uid) {
+    return Padding(
+      padding: const EdgeInsets.all(20),
+      child: uid == null
+          ? ListView(
+              children: [
+                if (_busy) const LinearProgressIndicator(),
+                if (_error != null)
+                  Text(
+                    _error!,
+                    style: const TextStyle(color: Colors.redAccent),
+                  ),
+              ],
+            )
+          : !_profileLoaded
+          ? const Center(child: CircularProgressIndicator())
+          : _me == null
+          ? ListView(
+              children: [
+                UsernamePrompt(
+                  suggestion: UsernameRules.suggestFrom(widget.displayName),
+                  displayName: widget.displayName,
+                  api: _api,
+                ),
+              ],
+            )
+          : _signedIn(uid, _me!),
     );
   }
 

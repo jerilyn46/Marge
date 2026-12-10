@@ -4,7 +4,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:marge/online/friends_api.dart';
 import 'package:marge/online/friends_models.dart';
+import 'package:marge/online/google_link.dart';
 import 'package:marge/ui/screens/online_friends_screen.dart';
+import 'package:marge/ui/widgets/google_account_card.dart';
+
+import 'google_link_fakes.dart';
 
 class Seeded<T> {
   Seeded(this.value);
@@ -297,6 +301,54 @@ void main() {
       await t.pumpAndSettle();
       expect(api.calls, ['invite:uAna:room9']);
       expect(find.text('Invited ✓'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Google card: off by default; on, a switch reloads for the new uid',
+    (t) async {
+      // flag off (default): no card
+      await pumpScreen(t);
+      expect(find.byType(GoogleAccountCard), findsNothing);
+
+      final auth = FakeAuth(uid: 'me')
+        ..owners['tok-1'] = ('saved', 'jerilyn46@gmail.com');
+      final svc = GoogleLinkService(
+        google: FakeGoogle(),
+        auth: auth,
+        enabled: true,
+        deleteServerData: () async => true,
+        forgetDevice: () async {},
+      );
+      final uids = <String?>[];
+      await t.pumpWidget(
+        MaterialApp(
+          home: OnlineFriendsScreen(
+            key: UniqueKey(),
+            displayName: 'Jerilyn R',
+            gemClaim: 100,
+            api: api,
+            signIn: () async {
+              uids.add(auth.uid);
+              return auth.uid;
+            },
+            googleLink: svc,
+            showGoogleCard: true,
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
+      expect(find.byType(GoogleAccountCard), findsOneWidget);
+      expect(
+        find.text('Pick a username'),
+        findsOneWidget,
+      ); // card never blocks it
+      await t.tap(find.byKey(const ValueKey('google-link-signin')));
+      await t.pumpAndSettle();
+      await t.tap(find.byKey(const ValueKey('google-switch-confirm')));
+      await t.pumpAndSettle();
+      expect(uids, ['me', 'saved']);
+      expect(find.text('Saved to Google: j***@gmail.com'), findsOneWidget);
     },
   );
 }
