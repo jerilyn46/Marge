@@ -82,13 +82,49 @@ export function cleanDisplayName(raw: unknown): string {
   return typeof raw === "string" ? raw.trim().replace(/\s+/g, " ").slice(0, 20) : "";
 }
 
-export type RateKind = "request" | "invite" | "search" | "rename";
+export type RateKind = "request" | "invite" | "search" | "rename" | "claim";
 export const RATE_LIMITS: Record<RateKind, { max: number; windowMs: number }> = {
   request: { max: 20, windowMs: 60 * 60_000 },
   invite: { max: 30, windowMs: 60 * 60_000 },
   search: { max: 60, windowMs: 10 * 60_000 },
   rename: { max: 5, windowMs: 24 * 60 * 60_000 },
+  claim: { max: 5, windowMs: 24 * 60 * 60_000 }, // first-time username claims per account
 };
+
+/**
+ * Scripted anonymous accounts can mint unlimited uids, so search and friend
+ * requests also have per-IP and global fixed-window buckets (ipRateLimits/*).
+ * Per-IP is generous because mobile carriers share IPs (CGNAT).
+ */
+export type IpKind = "search" | "request";
+export const IP_LIMITS: Record<IpKind, { perIp: number; global: number; windowMs: number }> = {
+  search: { perIp: 300, global: 20_000, windowMs: 10 * 60_000 },
+  request: { perIp: 100, global: 5_000, windowMs: 60 * 60_000 },
+};
+export const bucketOf = (now: number, windowMs: number) => Math.floor(now / windowMs);
+
+/** Fixed-window counter: next count, or null when the bucket is full. */
+export function bucketTake(count: unknown, max: number): number | null {
+  const c = typeof count === "number" && count >= 0 ? count : 0;
+  return c >= max ? null : c + 1;
+}
+
+/** Released usernames are held for their former owner for 30 days. */
+export const USERNAME_COOLDOWN_MS = 30 * 24 * 60 * 60_000;
+
+export type Tombstone = { uid?: unknown; availableAtMs?: unknown };
+/** Someone else may take a released name only after the cooldown (or if there is no tombstone). */
+export function tombstoneBlocks(t: Tombstone | null | undefined, uid: string, now: number): boolean {
+  if (!t || t.uid === uid) return false;
+  return typeof t.availableAtMs === "number" && t.availableAtMs > now;
+}
+
+export type AppCheckMode = "off" | "monitor" | "enforce";
+/** FRIENDS_APP_CHECK=off|monitor|enforce (default monitor: log only, never reject). */
+export function appCheckMode(env: string | undefined): AppCheckMode {
+  const v = (env ?? "").trim().toLowerCase();
+  return v === "off" || v === "enforce" ? v : "monitor";
+}
 
 /**
  * Sliding-window limiter over stored millisecond stamps.

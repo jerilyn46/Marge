@@ -14,7 +14,7 @@ import {
 } from "./engine";
 import { mergeTokens, sendTurnPush, TurnPush, turnPushRecipient, TurnSnap, turnSnap, validToken } from "./push";
 import { pushDeps, pushTokens } from "./pushWiring";
-import { deleteFriendData, sweepExpiredInvites, takeInvite } from "./friendsApi";
+import { deleteFriendData, sweepExpiredInvites, sweepFriendsExpiry, takeInvite } from "./friendsApi";
 export * from "./friendsApi";
 import { ABANDONED_RETENTION_MS, FINISHED_RETENTION_MS, scrubRoom, settleFinishedPot, sweepAction } from "./rooms";
 import { logger } from "firebase-functions";
@@ -356,6 +356,8 @@ export const sweepRooms = onSchedule("every 1 minutes", async () => {
   try {
     const n = await sweepExpiredInvites(now); // friend invites past expiresAt (TTL policy is the backstop)
     if (n) logger.info("sweepRooms expired invites", { n });
+    const f = await sweepFriendsExpiry(now); // username tombstones past cooldown, old IP-limit buckets
+    if (f) logger.info("sweepRooms expired friends docs", { n: f });
   } catch (e) { logger.error("sweepRooms invites failed", e); }
   for (const [status, keepMs] of [["finished", FINISHED_RETENTION_MS], ["abandoned", ABANDONED_RETENTION_MS]] as const) {
     await phase(`delete-${status}`, rooms.where("status", "==", status)

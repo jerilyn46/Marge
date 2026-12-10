@@ -17,9 +17,11 @@ import { DocumentReference, FieldValue, getFirestore, Timestamp, Transaction } f
 import { CallableRequest, HttpsError, onCall } from "firebase-functions/v2/https";
 import { logger } from "firebase-functions";
 import {
-  cleanDisplayName, INVITE_TTL_MS, inviteId, inviteLive, RateKind, rateTake, Relation, SEARCH_RESULTS, SEARCH_SCAN,
-  searchPrefix, usernameMessage, validateUsername,
+  appCheckMode, bucketOf, bucketTake, cleanDisplayName, INVITE_TTL_MS, inviteId, inviteLive, IpKind, IP_LIMITS,
+  RateKind, rateTake, Relation, SEARCH_RESULTS, SEARCH_SCAN, searchPrefix, tombstoneBlocks, USERNAME_COOLDOWN_MS,
+  usernameMessage, validateUsername,
 } from "./friends";
+import { createHash } from "node:crypto";
 import { InvitePush, sendInvitePush } from "./push";
 import { pushDeps } from "./pushWiring";
 
@@ -32,6 +34,56 @@ const profileRef = (uid: string) => db().collection("publicProfiles").doc(uid);
 const nameRef = (lower: string) => db().collection("usernames").doc(lower);
 const inviteRef = (id: string) => db().collection("invites").doc(id);
 const rateRef = (uid: string) => db().collection("rateLimits").doc(uid);
+const blockedByRef = (blocked: string, blocker: string) => userRef(blocked).collection("blockedBy").doc(blocker);
+const tombRef = (lower: string) => db().collection("usernameTombstones").doc(lower);
+const ipRateRef = (id: string) => db().collection("ipRateLimits").doc(id);
+
+/**
+ * App Check for the friends callables that scripted anonymous accounts could
+ * abuse (search, friend requests, username claims). Mode from the
+ * FRIENDS_APP_CHECK env var: monitor (default) logs and allows; enforce rejects
+ * calls without a valid App Check token; off skips. Stay in monitor until the
+ * App Check console setup (Play Integrity, SHA-256, debug tokens) is done.
+ */
+function checkAppCheck(req: CallableRequest, where: string) {
+  const mode = appCheckMode(process.env.FRIENDS_APP_CHECK);
+  if (mode === "off") return;
+  const ok = !!req.app;
+  if (!ok) logger.warn("friends app check: missing or invalid token", { where, mode });
+  if (!ok && mode === "enforce") throw new HttpsError("failed-precondition", "App verification failed");
+}
+
+/** Client IP as seen by Cloud Functions (first X-Forwarded-For hop, else socket). Hashed before storing. */
+function clientIp(req: CallableRequest): string {
+  const xff = req.rawRequest?.headers?.["x-forwarded-for"];
+  const first = (Array.isArray(xff) ? xff[0] : xff)?.split(",")[0]?.trim();
+  return first || req.rawRequest?.ip || "unknown";
+}
+const ipHash = (ip: string) => createHash("sha256").update(ip).digest("hex").slice(0, 24);
+
+/** Per-IP + global fixed-window limits for search and friend requests. */
+async function takeIpLimits(req: CallableRequest, kind: IpKind) {
+  const { perIp, global, windowMs } = IP_LIMITS[kind];
+  const now = Date.now();
+  const bucket = bucketOf(now, windowMs);
+  const expiresAt = Timestamp.fromMillis((bucket + 2) * windowMs); // TTL: keep one extra window
+  const ipRef = ipRateRef(`${kind}-ip-${ipHash(clientIp(req))}-${bucket}`);
+  const gRef = ipRateRef(`${kind}-global-${bucket}`);
+  await db().runTransaction(async (tx) => {
+    const [ipSnap, gSnap] = await Promise.all([tx.get(ipRef), tx.get(gRef)]);
+    const ipNext = bucketTake(ipSnap.data()?.count, perIp);
+    const gNext = bucketTake(gSnap.data()?.count, global);
+    if (ipNext === null || gNext === null) throw new HttpsError("resource-exhausted", `Too many ${kind}s, slow down`);
+    tx.set(ipRef, { kind, scope: "ip", count: ipNext, expiresAt }, { merge: true });
+    tx.set(gRef, { kind, scope: "global", count: gNext, expiresAt }, { merge: true });
+  });
+}
+
+/** Record a released username for its former owner (30-day cooldown for everyone else). */
+function writeTombstone(tx: Transaction, lower: string, uid: string, now = Date.now()) {
+  const availableAtMs = now + USERNAME_COOLDOWN_MS;
+  tx.set(tombRef(lower), { uid, releasedAt: Timestamp.fromMillis(now), availableAt: Timestamp.fromMillis(availableAtMs), availableAtMs });
+}
 
 function uidOf(req: CallableRequest): string {
   if (!req.auth) throw new HttpsError("unauthenticated", "Sign in first");
@@ -86,19 +138,29 @@ function makeFriends(tx: Transaction, a: string, pa: Profile | null, b: string, 
 /** Pick or change your unique username (case kept for display, unique case-insensitively). */
 export const claimUsername = onCall(async (req) => {
   const uid = uidOf(req);
+  checkAppCheck(req, "claimUsername");
   const v = validateUsername(req.data?.username);
   if (!v.ok) throw new HttpsError("invalid-argument", usernameMessage(v.reason));
   const displayName = cleanDisplayName(req.data?.displayName);
   const res = await db().runTransaction(async (tx) => {
-    const [nameSnap, profSnap] = await Promise.all([tx.get(nameRef(v.lower)), tx.get(profileRef(uid))]);
+    const [nameSnap, profSnap, tombSnap] = await Promise.all([
+      tx.get(nameRef(v.lower)), tx.get(profileRef(uid)), tx.get(tombRef(v.lower)),
+    ]);
     const rate = await readRate(tx, uid);
     if (nameSnap.exists && nameSnap.data()!.uid !== uid) throw new HttpsError("already-exists", "Username taken");
+    if (!nameSnap.exists && tombstoneBlocks(tombSnap.data(), uid, Date.now())) {
+      throw new HttpsError("already-exists", "Username recently released");
+    }
     const old = profileOf(profSnap);
     if (old && old.username === v.name && old.displayName === displayName) return { changed: false };
-    if (old && old.usernameLower !== v.lower) {
+    if (!old) {
+      useRate(tx, uid, rate, "claim"); // first-time claim
+    } else if (old.usernameLower !== v.lower) {
       useRate(tx, uid, rate, "rename");
       tx.delete(nameRef(old.usernameLower));
+      writeTombstone(tx, old.usernameLower, uid);
     }
+    if (tombSnap.exists) tx.delete(tombRef(v.lower)); // reclaiming own name, or cooldown over
     tx.set(nameRef(v.lower), { uid, createdAt: FieldValue.serverTimestamp() });
     tx.set(profileRef(uid), { username: v.name, usernameLower: v.lower, displayName, updatedAt: FieldValue.serverTimestamp() });
     return { changed: true };
@@ -122,28 +184,44 @@ async function refreshCopies(uid: string, p: Profile) {
  * Prefix search on usernames (min 3 chars, max 10 results), public fields only.
  * Hidden: yourself, anyone you blocked, anyone who blocked you. Never returns uids.
  */
+const SEARCH_MAX_PAGES = 8;
+
 export const searchUsers = onCall(async (req) => {
   const uid = uidOf(req);
+  checkAppCheck(req, "searchUsers");
   const q = searchPrefix(req.data?.q);
   if (!q) throw new HttpsError("invalid-argument", "Type at least 3 letters of a username");
   await takeRate(uid, "search");
-  const snap = await db().collection("publicProfiles").where("usernameLower", ">=", q)
-    .where("usernameLower", "<", q + "\uf8ff").orderBy("usernameLower").limit(SEARCH_SCAN).get();
-  const cands = snap.docs.filter((d) => d.id !== uid);
-  if (!cands.length) return { results: [] };
-  const refs = cands.flatMap((d) => [blockRef(uid, d.id), blockRef(d.id, uid), friendRef(uid, d.id), reqRef(uid, d.id)]);
-  const got = await db().getAll(...refs);
+  await takeIpLimits(req, "search");
+  // Over-fetch and page past rows filtered out (self, blocked either way) until
+  // SEARCH_RESULTS are found or the prefix runs out (at most SEARCH_MAX_PAGES pages).
   const results: Array<{ username: string; displayName: string; relation: Relation }> = [];
-  cands.forEach((d, i) => {
-    const [iBlocked, theyBlocked, friend, request] = got.slice(i * 4, i * 4 + 4);
-    if (iBlocked.exists || theyBlocked.exists || results.length >= SEARCH_RESULTS) return;
-    const p = d.data() as Profile;
-    const relation: Relation = friend.exists ? "friend"
-      : request.exists ? (request.data()!.direction === "in" ? "incoming" : "outgoing") : "none";
-    results.push({ username: p.username, displayName: p.displayName ?? "", relation });
-  });
+  let cursor: FirebaseFirestore.QueryDocumentSnapshot | null = null;
+  for (let page = 0; page < SEARCH_MAX_PAGES && results.length < SEARCH_RESULTS; page++) {
+    let query = db().collection("publicProfiles").where("usernameLower", ">=", q)
+      .where("usernameLower", "<", q + "\uf8ff").orderBy("usernameLower").limit(SEARCH_SCAN);
+    if (cursor) query = query.startAfter(cursor);
+    const snap = await query.get();
+    if (snap.empty) break;
+    cursor = snap.docs[snap.docs.length - 1];
+    const cands = snap.docs.filter((d) => d.id !== uid);
+    if (cands.length) {
+      const refs = cands.flatMap((d) => [blockRef(uid, d.id), blockRef(d.id, uid), friendRef(uid, d.id), reqRef(uid, d.id)]);
+      const got = await db().getAll(...refs);
+      cands.forEach((d, i) => {
+        const [iBlocked, theyBlocked, friend, request] = got.slice(i * 4, i * 4 + 4);
+        if (iBlocked.exists || theyBlocked.exists || results.length >= SEARCH_RESULTS) return;
+        const p = d.data() as Profile;
+        const relation: Relation = friend.exists ? "friend"
+          : request.exists ? (request.data()!.direction === "in" ? "incoming" : "outgoing") : "none";
+        results.push({ username: p.username, displayName: p.displayName ?? "", relation });
+      });
+    }
+    if (snap.size < SEARCH_SCAN) break; // source exhausted
+  }
   return { results };
 });
+
 
 async function resolveUsername(raw: unknown): Promise<string> {
   const v = searchPrefix(raw);
@@ -158,7 +236,9 @@ async function resolveUsername(raw: unknown): Promise<string> {
  */
 export const sendFriendRequest = onCall(async (req) => {
   const me = uidOf(req);
+  checkAppCheck(req, "sendFriendRequest");
   const them = otherUid(await resolveUsername(req.data?.username), me);
+  await takeIpLimits(req, "request");
   const status = await db().runTransaction(async (tx) => {
     const [myProf, theirProf, iBlocked, theyBlocked, friend, mine] = await Promise.all([
       tx.get(profileRef(me)), tx.get(profileRef(them)), tx.get(blockRef(me, them)), tx.get(blockRef(them, me)),
@@ -224,8 +304,11 @@ export const blockUser = onCall(async (req) => {
   const them = otherUid(req.data?.uid ?? await resolveUsername(req.data?.username), me);
   await db().runTransaction(async (tx) => {
     const pt = profileOf(await tx.get(profileRef(them)));
-    deleteBetween(tx, me, them);
+    deleteBetween(tx, me, them); // removes friend edges, request edges both ways and invites
     tx.set(blockRef(me, them), { uid: them, username: pt?.username ?? "", createdAt: FieldValue.serverTimestamp() });
+    // Reverse entry so "Delete my online data" can find blocks placed on this user
+    // without the blocks.uid collection-group index.
+    tx.set(blockedByRef(them, me), { uid: me, createdAt: FieldValue.serverTimestamp() });
   });
   return { ok: true };
 });
@@ -233,7 +316,14 @@ export const blockUser = onCall(async (req) => {
 export const unblockUser = onCall(async (req) => {
   const me = uidOf(req);
   const them = otherUid(req.data?.uid, me);
-  await blockRef(me, them).delete();
+  // Also drop any "shadow" outgoing request the blocked user sent while blocked,
+  // so it doesn't sit as "Request sent" forever after the unblock.
+  const b = db().batch();
+  b.delete(blockRef(me, them));
+  b.delete(blockedByRef(them, me));
+  b.delete(reqRef(me, them));
+  b.delete(reqRef(them, me));
+  await b.commit();
   return { ok: true };
 });
 
@@ -323,12 +413,16 @@ export async function sweepExpiredInvites(now: number) {
  */
 export async function deleteFriendData(uid: string) {
   const me = userRef(uid);
-  const [friends, reqs, blockedMe, invFrom, invTo, prof] = await Promise.all([
+  const [friends, reqs, blockedBy, myBlocks, blockedMeCG, invFrom, invTo, prof] = await Promise.all([
     me.collection("friends").get(), me.collection("requests").get(),
-    // Needs the blocks.uid COLLECTION_GROUP index (firestore.indexes.json). If it
-    // isn't built yet, still delete everything else rather than fail the request.
+    // Blocks others placed on me, via the reverse index written by blockUser (no collection-group index needed).
+    me.collection("blockedBy").get(),
+    // Blocks I placed: remove their reverse entries.
+    me.collection("blocks").get(),
+    // Legacy blocks from before the reverse index existed: collection-group query
+    // (needs the blocks.uid index; skipped with a log if it isn't built).
     db().collectionGroup("blocks").where("uid", "==", uid).get().catch((e) => {
-      logger.error("deleteFriendData: blocks-on-me query failed (index?)", { error: String(e) });
+      logger.error("deleteFriendData: blocks-on-me collection-group query failed (index?)", { error: String(e) });
       return { docs: [] as FirebaseFirestore.QueryDocumentSnapshot[] };
     }),
     db().collection("invites").where("from", "==", uid).get(),
@@ -338,16 +432,44 @@ export async function deleteFriendData(uid: string) {
   const w = db().bulkWriter();
   for (const d of friends.docs) w.delete(friendRef(d.id, uid));
   for (const d of reqs.docs) w.delete(reqRef(d.id, uid));
-  for (const d of blockedMe.docs) w.delete(d.ref);
+  for (const d of blockedBy.docs) w.delete(blockRef(d.id, uid)); // d.id = the blocker
+  for (const d of blockedMeCG.docs) w.delete(d.ref);
+  for (const d of myBlocks.docs) w.delete(blockedByRef(d.id, uid)); // d.id = the blocked user
   for (const d of [...invFrom.docs, ...invTo.docs]) w.delete(d.ref);
   const lower = profileOf(prof)?.usernameLower;
   if (lower) {
     const n = await nameRef(lower).get();
-    if (n.data()?.uid === uid) w.delete(nameRef(lower));
+    if (n.data()?.uid === uid) {
+      w.delete(nameRef(lower));
+      // Cooldown: nobody else can take this name for 30 days (the owner's account is gone anyway).
+      const now = Date.now();
+      const availableAtMs = now + USERNAME_COOLDOWN_MS;
+      w.set(tombRef(lower), { uid, releasedAt: Timestamp.fromMillis(now), availableAt: Timestamp.fromMillis(availableAtMs), availableAtMs });
+    }
   }
   w.delete(profileRef(uid));
   w.delete(rateRef(uid));
   await w.close();
-  await db().recursiveDelete(me);
+  await db().recursiveDelete(me); // users/{uid} and its friends/requests/blocks/blockedBy
   return { friends: friends.size, requests: reqs.size };
+}
+
+/** Server clock for clients (invite card expiry uses server time, not the device clock). */
+export const getServerTime = onCall(async (req) => {
+  uidOf(req);
+  return { nowMs: Date.now() };
+});
+
+/** sweepRooms phase: expired username tombstones and old IP-limit buckets (TTL policies are the backstop). */
+export async function sweepFriendsExpiry(now: number) {
+  let n = 0;
+  for (const [coll, field] of [["usernameTombstones", "availableAt"], ["ipRateLimits", "expiresAt"]] as const) {
+    const snap = await db().collection(coll).where(field, "<", Timestamp.fromMillis(now)).limit(200).get();
+    if (snap.empty) continue;
+    const b = db().batch();
+    snap.docs.forEach((d) => b.delete(d.ref));
+    await b.commit();
+    n += snap.size;
+  }
+  return n;
 }
