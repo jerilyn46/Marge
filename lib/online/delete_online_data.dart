@@ -3,6 +3,19 @@ import 'package:flutter/material.dart';
 import 'auth_service.dart';
 import 'online_flags.dart';
 
+/// Body of the "Delete my online data?" dialog. With friends on, it also says
+/// the username is held for 30 days after deletion (Tester N2): the server
+/// keeps a usernameTombstones record so nobody else can take it right away.
+String deleteOnlineDataMessage({required bool friends}) =>
+    'Deletes your online account, display name, online gem balance'
+    '${friends ? ', username, online friends, friend requests, blocks and game invites' : ''} and '
+    'room history from our servers. Your name may still appear on results '
+    'of games that already finished until those rooms clear within 24 '
+    'hours.${friends ? ' Your username is then held for 30 days so no one '
+            'else can take it right away, and released after that.' : ''} '
+    'Offline play and your on-device gems are not affected. This '
+    'cannot be undone.';
+
 /// "Delete my online data" — required before online Play review.
 /// Deletes the anonymous account plus server room/gem/name data.
 Future<bool> confirmAndDeleteOnlineData(BuildContext context) async {
@@ -10,14 +23,7 @@ Future<bool> confirmAndDeleteOnlineData(BuildContext context) async {
     context: context,
     builder: (c) => AlertDialog(
       title: const Text('Delete my online data?'),
-      content: Text(
-        'Deletes your online account, display name, online gem balance'
-        '${kFriendsEnabled ? ', username, online friends, friend requests, blocks and game invites' : ''} and '
-        'room history from our servers. Your name may still appear on results '
-        'of games that already finished until those rooms clear within 24 '
-        'hours. Offline play and your on-device gems are not affected. This '
-        'cannot be undone.',
-      ),
+      content: Text(deleteOnlineDataMessage(friends: kFriendsEnabled)),
       actions: [
         TextButton(
           onPressed: () => Navigator.pop(c, false),
