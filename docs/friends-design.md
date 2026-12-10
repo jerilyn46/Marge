@@ -186,3 +186,12 @@ New TTL field overrides (automatic cleanup; `sweepRooms` also sweeps them):
    `FRIENDS_APP_CHECK=enforce` env switch on the friends functions.
 6. Watch logs for `friends app check: missing or invalid token` with `mode: monitor`
    for a few days before switching to enforce.
+
+### 7.5 Deleted account's old sign-in token (Tester L7)
+`deleteOnlineData` already deleted the Firebase Auth user, but callable auth only
+verifies the ID-token signature (no revocation check), so an old token kept working
+for up to ~1 h. Now `deleteOnlineData` writes `deletedAccounts/{uid}`
+(`deletedAtMs`, TTL `expiresAt` +2 h), calls `revokeRefreshTokens(uid)`, then deletes
+the Auth user. Every signed-in callable (rooms and friends) goes through
+`uidOfChecked`, which rejects tokens for a deleted uid. Cost: one extra Firestore
+read per callable. Anonymous uids are never reused, so live users are unaffected.

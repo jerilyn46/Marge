@@ -251,6 +251,18 @@ try {
   ok(!(await adminDoc(`invites/${inv4.inviteId}`)), "invites from A gone");
   ok((await adminList(`users/${A.uid}/blocks`)).length === 0 && !(await adminDoc(`users/${A.uid}`)), "A's blocks + users doc gone");
   ok(!(await call(B, "searchUsers", { q: "ana" })).results.some((r) => r.username === "Ana_2"), "deleted user no longer searchable");
+  // ---- L7: a deleted account's old ID token is rejected by the callables ----
+  const H = await anonU();
+  await call(H, "claimUsername", { username: "Hal_1" });
+  await call(H, "deleteOnlineData");
+  const marker = await adminDoc(`deletedAccounts/${H.uid}`);
+  ok(typeof marker?.deletedAtMs === "number", "deleteOnlineData records deletedAccounts/{uid}");
+  ok(await fails_(H, "searchUsers", { q: "ana" }, /UNAUTHENTICATED.*deleted/), "old token rejected by searchUsers");
+  ok(await fails_(H, "claimUsername", { username: "Hal_2" }, /UNAUTHENTICATED.*deleted/), "old token can't re-claim a username");
+  ok(await fails_(H, "createRoom", { seatCount: 4, botCount: 0, ante: 10 }, /UNAUTHENTICATED.*deleted/), "old token rejected by room callables (createRoom)");
+  ok(await fails_(H, "deleteOnlineData", {}, /UNAUTHENTICATED.*deleted/), "old token can't re-run delete");
+  ok((await adminDoc("usernames/hal_2")) === null, "nothing recreated by the old token");
+  ok((await err(call(B, "getServerTime"))) === "ok", "live accounts unaffected");
   await call(B, "deleteOnlineData"); await call(D, "deleteOnlineData");
   for (const c of ["publicProfiles"]) for (const d of await adminList(c)) if (d.id.startsWith("pg_")) await fetch(`${FS}/${c}/${d.id}`, { method: "DELETE", headers: { authorization: "Bearer owner" } });
   ok((await adminList("invites")).length === 0 && (await adminList("publicProfiles")).length === 0 && (await adminList("usernames")).length === 0,

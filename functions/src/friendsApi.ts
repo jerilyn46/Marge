@@ -22,6 +22,7 @@ import {
   usernameMessage, validateUsername,
 } from "./friends";
 import { createHash } from "node:crypto";
+import { uidOfChecked } from "./authGuard";
 import { InvitePush, sendInvitePush } from "./push";
 import { pushDeps } from "./pushWiring";
 
@@ -86,10 +87,7 @@ function writeTombstone(tx: Transaction, lower: string, uid: string, now = Date.
   tx.set(tombRef(lower), { uid, releasedAt: Timestamp.fromMillis(now), availableAt: Timestamp.fromMillis(availableAtMs), availableAtMs });
 }
 
-function uidOf(req: CallableRequest): string {
-  if (!req.auth) throw new HttpsError("unauthenticated", "Sign in first");
-  return req.auth.uid;
-}
+
 
 function otherUid(raw: unknown, me: string): string {
   const u = typeof raw === "string" ? raw.trim() : "";
@@ -138,7 +136,7 @@ function makeFriends(tx: Transaction, a: string, pa: Profile | null, b: string, 
 
 /** Pick or change your unique username (case kept for display, unique case-insensitively). */
 export const claimUsername = onCall(async (req) => {
-  const uid = uidOf(req);
+  const uid = await uidOfChecked(req);
   checkAppCheck(req, "claimUsername");
   const v = validateUsername(req.data?.username);
   if (!v.ok) throw new HttpsError("invalid-argument", usernameMessage(v.reason));
@@ -188,7 +186,7 @@ async function refreshCopies(uid: string, p: Profile) {
 const SEARCH_MAX_PAGES = 8;
 
 export const searchUsers = onCall(async (req) => {
-  const uid = uidOf(req);
+  const uid = await uidOfChecked(req);
   checkAppCheck(req, "searchUsers");
   const q = searchPrefix(req.data?.q);
   if (!q) throw new HttpsError("invalid-argument", "Type at least 3 letters of a username");
@@ -236,7 +234,7 @@ async function resolveUsername(raw: unknown): Promise<string> {
  * If they blocked you, it is silently dropped (you see "pending", they see nothing).
  */
 export const sendFriendRequest = onCall(async (req) => {
-  const me = uidOf(req);
+  const me = await uidOfChecked(req);
   checkAppCheck(req, "sendFriendRequest");
   const them = otherUid(await resolveUsername(req.data?.username), me);
   await takeIpLimits(req, "request");
@@ -263,7 +261,7 @@ export const sendFriendRequest = onCall(async (req) => {
 
 /** Accept or decline an incoming request (`uid` = requester). */
 export const respondFriendRequest = onCall(async (req) => {
-  const me = uidOf(req);
+  const me = await uidOfChecked(req);
   const them = otherUid(req.data?.uid, me);
   const accept = req.data?.accept === true;
   await db().runTransaction(async (tx) => {
@@ -277,7 +275,7 @@ export const respondFriendRequest = onCall(async (req) => {
 
 /** Withdraw a request you sent. */
 export const cancelFriendRequest = onCall(async (req) => {
-  const me = uidOf(req);
+  const me = await uidOfChecked(req);
   const them = otherUid(req.data?.uid, me);
   await db().runTransaction(async (tx) => {
     const mine = await tx.get(reqRef(me, them));
@@ -289,7 +287,7 @@ export const cancelFriendRequest = onCall(async (req) => {
 
 /** Unfriend (both lists) and drop pending invites between you. */
 export const removeFriend = onCall(async (req) => {
-  const me = uidOf(req);
+  const me = await uidOfChecked(req);
   const them = otherUid(req.data?.uid, me);
   await db().runTransaction(async (tx) => { deleteBetween(tx, me, them); });
   return { ok: true };
@@ -301,7 +299,7 @@ export const removeFriend = onCall(async (req) => {
  * search and their requests/invites are silently dropped.
  */
 export const blockUser = onCall(async (req) => {
-  const me = uidOf(req);
+  const me = await uidOfChecked(req);
   const them = otherUid(req.data?.uid ?? await resolveUsername(req.data?.username), me);
   await db().runTransaction(async (tx) => {
     const pt = profileOf(await tx.get(profileRef(them)));
@@ -315,7 +313,7 @@ export const blockUser = onCall(async (req) => {
 });
 
 export const unblockUser = onCall(async (req) => {
-  const me = uidOf(req);
+  const me = await uidOfChecked(req);
   const them = otherUid(req.data?.uid, me);
   // Also drop any "shadow" outgoing request the blocked user sent while blocked,
   // so it doesn't sit as "Request sent" forever after the unblock.
@@ -334,7 +332,7 @@ export const unblockUser = onCall(async (req) => {
  * has a token; the in-app toast listens to invites/{id} where to == uid.
  */
 export const inviteFriend = onCall(async (req) => {
-  const me = uidOf(req);
+  const me = await uidOfChecked(req);
   const them = otherUid(req.data?.friendUid, me);
   const roomId = typeof req.data?.roomId === "string" ? req.data.roomId : "";
   if (!roomId || roomId.includes("/")) throw new HttpsError("invalid-argument", "Bad room");
@@ -367,7 +365,7 @@ export const inviteFriend = onCall(async (req) => {
 
 /** Dismiss (recipient) or withdraw (sender) an invite. */
 export const declineInvite = onCall(async (req) => {
-  const me = uidOf(req);
+  const me = await uidOfChecked(req);
   const id = String(req.data?.inviteId ?? "");
   if (!id || id.includes("/")) throw new HttpsError("invalid-argument", "Bad invite");
   await db().runTransaction(async (tx) => {
@@ -457,14 +455,14 @@ export async function deleteFriendData(uid: string) {
 
 /** Server clock for clients (invite card expiry uses server time, not the device clock). */
 export const getServerTime = onCall(async (req) => {
-  uidOf(req);
+  await uidOfChecked(req);
   return { nowMs: Date.now() };
 });
 
 /** sweepRooms phase: expired username tombstones and old IP-limit buckets (TTL policies are the backstop). */
 export async function sweepFriendsExpiry(now: number) {
   let n = 0;
-  for (const [coll, field] of [["usernameTombstones", "availableAt"], ["ipRateLimits", "expiresAt"]] as const) {
+  for (const [coll, field] of [["usernameTombstones", "availableAt"], ["ipRateLimits", "expiresAt"], ["deletedAccounts", "expiresAt"]] as const) {
     const snap = await db().collection(coll).where(field, "<", Timestamp.fromMillis(now)).limit(200).get();
     if (snap.empty) continue;
     const b = db().batch();

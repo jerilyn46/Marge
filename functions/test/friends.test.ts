@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  appCheckMode, bucketOf, bucketTake, cleanDisplayName, INVITE_TTL_MS, inviteId, inviteLive, RATE_LIMITS, rateTake, searchPrefix, tombstoneBlocks, USERNAME_COOLDOWN_MS, usernameMessage, validateUsername,
+  appCheckMode, bucketOf, bucketTake, cleanDisplayName, INVITE_TTL_MS, inviteId, inviteLive, RATE_LIMITS, rateTake, searchPrefix, tombstoneBlocks, USERNAME_COOLDOWN_MS, deletedAccountBlocks, DELETED_ACCOUNT_TTL_MS, usernameMessage, validateUsername,
 } from "../src/friends";
 import { invitePushMessage, invitePushText, sendInvitePush, SendResult } from "../src/push";
 
@@ -143,4 +143,13 @@ test("review: App Check mode defaults to monitor", () => {
   assert.equal(appCheckMode("garbage"), "monitor");
   assert.equal(appCheckMode(" Enforce "), "enforce");
   assert.equal(appCheckMode("off"), "off");
+});
+
+test("L7: deleted account's old token is rejected; no marker → allowed", () => {
+  const del = Date.UTC(2026, 11, 10, 17, 0, 30);
+  assert.equal(deletedAccountBlocks(undefined, del / 1000 - 60), false, "never deleted");
+  assert.equal(deletedAccountBlocks(del, del / 1000 - 600), true, "token from sign-in before deletion");
+  assert.equal(deletedAccountBlocks(del, del / 1000), true, "same second as deletion");
+  assert.equal(deletedAccountBlocks(del, undefined), true, "no auth_time → reject");
+  assert.equal(DELETED_ACCOUNT_TTL_MS, 2 * 60 * 60_000, "marker kept longer than the 1 h token lifetime");
 });

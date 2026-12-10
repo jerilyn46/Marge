@@ -144,3 +144,19 @@ export function inviteLive(expiresAtMs: number | null | undefined, now: number):
 }
 
 export type Relation = "none" | "friend" | "outgoing" | "incoming";
+
+/**
+ * L7: a deleted account's already-issued ID token stays cryptographically valid
+ * for up to ~1 h (callable auth verifies the signature without checkRevoked).
+ * deleteOnlineData records deletedAccounts/{uid}; every signed-in callable
+ * rejects tokens for a deleted uid issued at or before the deletion.
+ */
+export const DELETED_ACCOUNT_TTL_MS = 2 * 60 * 60_000;
+
+export function deletedAccountBlocks(deletedAtMs: unknown, authTimeSec: unknown): boolean {
+  if (typeof deletedAtMs !== "number") return false;
+  // auth_time is in seconds; a token whose sign-in is after the deletion can't
+  // exist for a deleted uid, but be lenient on the boundary (same second).
+  if (typeof authTimeSec === "number" && authTimeSec * 1000 > deletedAtMs + 1000) return false;
+  return true;
+}

@@ -4,7 +4,6 @@
  * Rules live in ./engine.ts (port of lib/engine). See docs/multiplayer-invite-mvp.md.
  */
 import { initializeApp } from "firebase-admin/app";
-import { getAuth } from "firebase-admin/auth";
 import { FieldValue, getFirestore, Timestamp, Transaction } from "firebase-admin/firestore";
 import { onSchedule } from "firebase-functions/v2/scheduler";
 import { randomInt } from "node:crypto";
@@ -19,6 +18,7 @@ export * from "./friendsApi";
 import { ABANDONED_RETENTION_MS, FINISHED_RETENTION_MS, scrubRoom, settleFinishedPot, sweepAction } from "./rooms";
 import { logger } from "firebase-functions";
 import { HttpsError, onCall, CallableRequest } from "firebase-functions/v2/https";
+import { markAccountDeleted, uidOfChecked } from "./authGuard";
 
 initializeApp();
 const db = getFirestore();
@@ -28,10 +28,7 @@ const STARTING_GEMS = 100;
 const MAX_CLIENT_CLAIM = 5000; // MVP cap on first-auth seed (honesty risk)
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O/1/I
 
-function uidOf(req: CallableRequest): string {
-  if (!req.auth) throw new HttpsError("unauthenticated", "Sign in first");
-  return req.auth.uid;
-}
+
 
 function seatLabel(name: unknown, uid: string): string {
   const n = typeof name === "string" ? name.trim().slice(0, 20) : "";
@@ -61,7 +58,7 @@ async function ensureUser(tx: Transaction, uid: string, name: unknown, claim: un
 }
 
 export const createRoom = onCall(async (req) => {
-  const uid = uidOf(req);
+  const uid = await uidOfChecked(req);
   const { seatCount = 4, botCount = 0, ante = 10, displayName, clientGemClaim } = req.data ?? {};
   if (seatCount < 2 || seatCount > 8 || botCount < 0 || botCount >= seatCount) {
     throw new HttpsError("invalid-argument", "Bad seat/bot counts");
@@ -106,7 +103,7 @@ async function joinTx(tx: Transaction, roomId: string, uid: string, displayName:
 }
 
 export const joinRoom = onCall(async (req) => {
-  const uid = uidOf(req);
+  const uid = await uidOfChecked(req);
   const code = String(req.data?.code ?? "").toUpperCase();
   const codeSnap = await db.collection("roomCodes").doc(code).get();
   if (!codeSnap.exists) throw new HttpsError("not-found", "No room with that code");
@@ -117,7 +114,7 @@ export const joinRoom = onCall(async (req) => {
 
 /** Friend invite → seat in the inviter's lobby (same checks as joinRoom); the invite is used up. */
 export const acceptInvite = onCall(async (req) => {
-  const uid = uidOf(req);
+  const uid = await uidOfChecked(req);
   const roomId = await db.runTransaction(async (tx) => {
     const inv = await takeInvite(tx, req.data?.inviteId, uid);
     await joinTx(tx, inv.roomId, uid, req.data?.displayName, req.data?.clientGemClaim);
@@ -200,7 +197,7 @@ function checkVersion(room: Record<string, any>, expected: unknown) {
 }
 
 export const leaveRoom = onCall(async (req) => {
-  const uid = uidOf(req);
+  const uid = await uidOfChecked(req);
   const push = await withRoom(req.data?.roomId, async (tx, ref, room): Promise<TurnPush | null> => {
     const i = mySeat(room, uid);
     if (room.status === "lobby") {
@@ -235,7 +232,7 @@ export const leaveRoom = onCall(async (req) => {
 
 /** Host heartbeat while waiting in the lobby: bumps lastActivity so the 30-min idle sweep keeps the code alive. */
 export const keepLobby = onCall(async (req) => {
-  const uid = uidOf(req);
+  const uid = await uidOfChecked(req);
   await withRoom(req.data?.roomId, async (tx, ref, room) => {
     if (room.hostUid !== uid) throw new HttpsError("permission-denied", "Host only");
     if (room.status !== "lobby") throw new HttpsError("failed-precondition", "Room not open");
@@ -245,7 +242,7 @@ export const keepLobby = onCall(async (req) => {
 });
 
 export const startMatch = onCall(async (req) => {
-  const uid = uidOf(req);
+  const uid = await uidOfChecked(req);
   const push = await withRoom(req.data?.roomId, async (tx, ref, room) => {
     if (room.hostUid !== uid) throw new HttpsError("permission-denied", "Host only");
     if (room.status !== "lobby") throw new HttpsError("failed-precondition", "Already started");
@@ -278,7 +275,7 @@ export const startMatch = onCall(async (req) => {
 });
 
 async function act(req: CallableRequest, fn: (m: MatchState, seat: number) => void) {
-  const uid = uidOf(req);
+  const uid = await uidOfChecked(req);
   const push = await withRoom(req.data?.roomId, async (tx, ref, room) => {
     if (room.status !== "playing") throw new HttpsError("failed-precondition", "Match not running");
     checkVersion(room, req.data?.expectedVersion);
@@ -303,7 +300,7 @@ export const submitKeep = onCall((req) => act(req, (m, seat) => bank(m, seat)));
 
 /** Host ends the match early: everyone keeps their table bank. */
 export const endMatch = onCall(async (req) => {
-  const uid = uidOf(req);
+  const uid = await uidOfChecked(req);
   await withRoom(req.data?.roomId, async (tx, ref, room) => {
     if (room.hostUid !== uid) throw new HttpsError("permission-denied", "Host only");
     if (room.status !== "playing") return;
@@ -371,7 +368,7 @@ export const sweepRooms = onSchedule("every 1 minutes", async () => {
 
 /** "Delete my online data" (required before online Play review). */
 export const deleteOnlineData = onCall(async (req) => {
-  const uid = uidOf(req);
+  const uid = await uidOfChecked(req);
   const rooms = await db.collection("rooms").where("memberUids", "array-contains", uid).get();
   let roomsDeleted = 0;
   for (const doc of rooms.docs) {
@@ -401,7 +398,7 @@ export const deleteOnlineData = onCall(async (req) => {
   await pushTokens(uid).delete();
   const friends = await deleteFriendData(uid); // username, profile, friend edges, requests, blocks, invites
   await db.collection("users").doc(uid).delete();
-  await getAuth().deleteUser(uid);
+  await markAccountDeleted(uid); // deletedAccounts marker + revoke refresh tokens + delete Auth user (L7)
   return { ok: true, roomsScrubbed: rooms.size, roomsDeleted, friendsRemoved: friends.friends };
 });
 
@@ -410,7 +407,7 @@ export const deleteOnlineData = onCall(async (req) => {
  * server-only). `replaces` = the previous token on refresh. Newest 5 kept.
  */
 export const registerPushToken = onCall(async (req) => {
-  const uid = uidOf(req);
+  const uid = await uidOfChecked(req);
   const token = req.data?.token;
   if (!validToken(token)) throw new HttpsError("invalid-argument", "Bad push token");
   const ref = pushTokens(uid);
