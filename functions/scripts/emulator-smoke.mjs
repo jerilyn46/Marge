@@ -45,6 +45,11 @@ try {
   ok(/^[A-Z2-9]{6}$/.test(code), `createRoom code ${code}`);
   ok((await call(g, "joinRoom", { code, displayName: "Guest", clientGemClaim: 300 })).roomId === roomId, "joinRoom guest");
   await call(c, "joinRoom", { code, displayName: "Carol", clientGemClaim: 200 });
+  for (const blank of ["", "   ", undefined]) {
+    let msg = "";
+    try { await call(c, "joinRoom", { code: blank, displayName: "Carol" }); } catch (e) { msg = e.message; }
+    ok(/not.found/i.test(msg) && !/internal/i.test(msg), `joinRoom with ${JSON.stringify(blank)} code → not-found, not internal (${msg.slice(0, 60)})`);
+  }
   let r = await room(roomId); r.id = roomId;
   ok(r.seats.filter((s) => s.kind === "bot").length === 1, "1 bot seat, open seats not auto-filled");
   for (const s of r.seats) if (s.uid) tokOf[s.uid] = { Host: h, Guest: g, Carol: c }[s.displayName];
