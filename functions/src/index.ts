@@ -396,7 +396,14 @@ export const deleteOnlineData = onCall(async (req) => {
     await notifyTurn(push);
   }
   await pushTokens(uid).delete();
-  const friends = await deleteFriendData(uid); // username, profile, friend edges, requests, blocks, invites
+  // Best effort: a friends-cleanup failure must not stop the account deletion
+  // (rooms are already scrubbed above; the Auth user is deleted below).
+  let friends = { friends: 0, requests: 0 };
+  try {
+    friends = await deleteFriendData(uid);
+  } catch (e) {
+    logger.error("deleteOnlineData friends cleanup failed", { error: String((e as Error)?.message ?? e) });
+  }
   await db.collection("users").doc(uid).delete();
   await markAccountDeleted(uid); // deletedAccounts marker + revoke refresh tokens + delete Auth user (L7)
   return { ok: true, roomsScrubbed: rooms.size, roomsDeleted, friendsRemoved: friends.friends };
