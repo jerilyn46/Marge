@@ -1,6 +1,11 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+
 import 'package:flutter/material.dart';
 
 import '../../debug/settle_log.dart';
+import '../../services/crash_reporting.dart';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -146,6 +151,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               ),
             ),
             if (kOnlineInviteEnabled) const DeleteOnlineDataTile(),
+            const CrashlyticsTestTile(),
             const SizedBox(height: 24),
             // Long-press the version for the dice-lock breadcrumbs (support).
             GestureDetector(
@@ -210,6 +216,117 @@ class SettleLogDialog extends StatelessWidget {
         TextButton(
           onPressed: () => Navigator.pop(context),
           child: const Text('Close'),
+        ),
+      ],
+    );
+  }
+}
+
+/// Debug/QA-only Crashlytics checks: a non-fatal report and a forced crash.
+/// Hidden in production release builds (see [CrashReporting.testToolsVisible]).
+class CrashlyticsTestTile extends StatefulWidget {
+  const CrashlyticsTestTile({
+    super.key,
+    this.debugModeOverride,
+    this.qaBuildOverride,
+  });
+
+  /// Test hooks: pretend debug mode / QA build on or off.
+  final bool? debugModeOverride;
+  final bool? qaBuildOverride;
+
+  @override
+  State<CrashlyticsTestTile> createState() => _CrashlyticsTestTileState();
+}
+
+class _CrashlyticsTestTileState extends State<CrashlyticsTestTile> {
+  bool _qaBuild = false;
+
+  bool get _debugMode => widget.debugModeOverride ?? kDebugMode;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.qaBuildOverride != null) {
+      _qaBuild = widget.qaBuildOverride!;
+    } else if (!_debugMode) {
+      unawaited(
+        CrashReporting.isQaBuild().then((qa) {
+          if (mounted && qa) setState(() => _qaBuild = true);
+        }),
+      );
+    }
+  }
+
+  void _snack(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  Future<void> _nonFatal() async {
+    if (!CrashReporting.isReady) {
+      _snack('Crash reporting is not available in this build.');
+      return;
+    }
+    await CrashReporting.recordTestNonFatal();
+    _snack('Test non-fatal recorded. Check Crashlytics in a few minutes.');
+  }
+
+  Future<void> _crash() async {
+    final go = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Send a test crash?'),
+        content: const Text(
+          'Marge will close now. Open it again to send the report, then check '
+          'Firebase console > Crashlytics in about 5 minutes.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Crash now'),
+          ),
+        ],
+      ),
+    );
+    if (go != true) return;
+    if (!CrashReporting.isReady) {
+      _snack('Crash reporting is not available in this build.');
+      return;
+    }
+    CrashReporting.forceTestCrash();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!CrashReporting.testToolsVisible(
+      debugMode: _debugMode,
+      qaBuild: _qaBuild,
+    )) {
+      return const SizedBox.shrink();
+    }
+    return Column(
+      key: const ValueKey('settings-crashlytics-test'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Divider(height: 32),
+        ListTile(
+          leading: const Icon(Icons.bug_report_outlined),
+          title: const Text('Send test non-fatal (Crashlytics)'),
+          subtitle: const Text(
+            'Debug/QA only. Records an error; app stays open',
+          ),
+          onTap: _nonFatal,
+        ),
+        ListTile(
+          leading: const Icon(Icons.warning_amber_rounded),
+          title: const Text('Test crash (Crashlytics)'),
+          subtitle: const Text('Debug/QA only. Closes the app'),
+          onTap: _crash,
         ),
       ],
     );

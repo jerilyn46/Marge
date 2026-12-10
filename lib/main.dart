@@ -9,6 +9,7 @@ import 'ads/ads_service.dart';
 import 'online/online_flags.dart';
 import 'online/turn_push.dart';
 import 'services/coin_ledger.dart';
+import 'services/crash_reporting.dart';
 import 'services/daily_gems_reminder.dart';
 import 'services/friends_service.dart';
 import 'services/gem_iap.dart';
@@ -80,6 +81,9 @@ Future<void> main() async {
 
   WidgetsBinding.instance.addPostFrameCallback((_) {
     unawaited(StartupLog.mark('first-frame'));
+    // Crash reporting (Crashlytics) for every player, offline included.
+    // After the first frame; failures only turn reporting off.
+    unawaited(CrashReporting.start());
     // Attach the Play Billing purchase listener now (not on first Shop open)
     // so pending / unacknowledged gem purchases are credited and completed.
     // Post-frame only: nothing native before runApp. Failures are contained.
