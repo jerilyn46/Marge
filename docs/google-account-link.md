@@ -28,7 +28,7 @@ Code: `lib/online/google_link.dart` (service with fakeable ports), `lib/ui/widge
 Package: `google_sign_in` 7.x (`GoogleSignIn.instance.initialize/authenticate`, Credential
 Manager on Android). Only the ID token is handed to Firebase.
 
-## Setup that must happen outside the code (not done by this PR)
+## Setup that must happen outside the code (DONE — Firebase / Google console setup completed Dec 10, 2026)
 1. Firebase console, Authentication, Sign-in method: enable **Google** for `marge-online`
    (set the support email).
 2. Firebase console, Project settings, each Android app: add SHA-1 and SHA-256 for both
@@ -40,8 +40,10 @@ Manager on Android). Only the ID token is handed to Firebase.
      Play re-signs installs, so Google sign-in fails on Play builds without it.
    * Optional, local debug runs only: `~/.android/debug.keystore`.
 3. Re-download `google-services.json` after 1 and 2. It must contain `oauth_client` entries
-   (Android clients per fingerprint and the type-3 web client). The current file has
-   `oauth_client: []` for both apps, so Google sign-in cannot work until this is done.
+   (Android clients per fingerprint and the type-3 web client). Done: the fresh file
+   (kept outside the repo, never committed) now has `oauth_client` entries for both apps,
+   including the type-3 web client
+   `591247134321-fm4orb3f7hg1tht33q5dtllts7olagsp.apps.googleusercontent.com`.
    The google-services Gradle plugin turns the web client into `default_web_client_id`, which
    google_sign_in uses as the server client id (override: `--dart-define=MARGE_GOOGLE_WEB_CLIENT_ID=...`).
 4. Google Cloud console (project behind `marge-online`), Google Auth Platform / OAuth consent
@@ -54,6 +56,6 @@ Manager on Android). Only the ID token is handed to Firebase.
 * `cd functions && npm test && npm run smoke:google` (Auth/Firestore/Functions emulators;
   `JAVA_HOME=/home/box/sdk/jdk-21.0.13+9-jre` and its `bin` on PATH): link keeps the uid and docs, no
   email in Firestore, already-in-use refused, switch, delete removes the Auth user.
-* On device, after setup 1 to 4: QA build with both flags. Settings, Sign in with Google,
+* On device (setup 1 to 4 is done): QA build with both flags. Settings, Sign in with Google,
   "Saved to Google: x***@..."; clear app data, play online, sign in again: conflict dialog,
   switch: username, friends and gems are back. Then Sign out and Delete my online data.

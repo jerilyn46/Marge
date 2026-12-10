@@ -41,6 +41,15 @@ async function call(u, name, data = {}) {
   if (j.error) throw new Error(`${name}: ${j.error.status} ${j.error.message}`);
   return j.result;
 }
+async function fails_(u, name, data, re) {
+  try { await call(u, name, data); return false; } catch (e) { return re.test(e.message) ? true : (console.log("   got:", e.message), false); }
+}
+const val = (x) => x == null ? x : "stringValue" in x ? x.stringValue : "integerValue" in x ? +x.integerValue : "doubleValue" in x ? x.doubleValue : x;
+const plain = (f) => Object.fromEntries(Object.entries(f ?? {}).map(([k, y]) => [k, val(y)]));
+async function adminDoc(path) {
+  const r = await fetch(`${FS}/${path}`, { headers: { authorization: "Bearer owner" } });
+  return r.status === 404 ? null : plain((await r.json()).fields);
+}
 async function adminRaw(path) {
   const r = await fetch(`${FS}/${path}`, { headers: { authorization: "Bearer owner" } });
   return r.status === 404 ? null : JSON.stringify((await r.json()).fields);
@@ -83,17 +92,29 @@ try {
   // "Switch to that account": clean up the abandoned anonymous account, then sign in as the saved one
   await call(B, "deleteOnlineData");
   ok(!(await adminRaw("usernames/old_b")) && !(await allAuthUids()).includes(B.uid), "abandoned anonymous account: data + Auth user deleted, username freed");
+  ok(typeof (await adminDoc(`deletedAccounts/${B.uid}`))?.deletedAtMs === "number", "abandoned guest: deleteOnlineData wrote deletedAccounts/{guest uid} (L7)");
+  ok(await fails_(B, "claimUsername", { username: "Old_B2" }, /UNAUTHENTICATED.*deleted/), "abandoned guest's old ID token is rejected (uidOfChecked)");
   const sw = await idp(G);
   ok(sw.user.uid === A.uid, "switch signs in as the saved account (old uid active)");
   ok(JSON.parse(await adminRaw(`publicProfiles/${A.uid}`)).username.stringValue === "Link_A" && !!(await adminRaw(`users/${A.uid}`)), "saved account's data still there after the switch");
+  ok((await adminDoc(`deletedAccounts/${A.uid}`)) === null, "saved (Google-linked) uid has no deletedAccounts marker");
+  const back2 = await idp(G); // fresh Google sign-in to the linked account (e.g. on a new phone)
+  ok(back2.user?.uid === A.uid, "fresh Google sign-in to the linked account keeps the uid");
+  await call(back2.user, "getServerTime");
+  await call(back2.user, "searchUsers", { q: "link" });
+  ok(true, "linked uid (after Google sign-in) passes uidOfChecked on room-agnostic and friends callables");
 
   // ---- delete my online data removes the linked Auth user too ----
   await call(sw.user, "deleteOnlineData");
   ok(!(await adminRaw(`users/${A.uid}`)) && !(await adminRaw(`publicProfiles/${A.uid}`)) && !(await adminRaw("usernames/link_a")), "delete removes users/, publicProfiles/ and username");
   ok(!(await allAuthUids()).includes(A.uid), "delete removes the Firebase Auth user itself");
+  ok(typeof (await adminDoc(`deletedAccounts/${A.uid}`))?.deletedAtMs === "number", "deleting a Google-linked account writes deletedAccounts/{uid}");
+  ok(await fails_(sw.user, "getServerTime", {}, /UNAUTHENTICATED.*deleted/), "deleted linked account's old ID token is rejected");
   const again = await idp(G);
   ok(again.user && again.user.uid !== A.uid, "the Google link is gone: signing in again starts a brand-new account");
   ok(!(await adminRaw(`users/${again.user.uid}`)), "...with none of the old data");
+  await call(again.user, "getServerTime");
+  ok((await adminDoc(`deletedAccounts/${again.user.uid}`)) === null, "new account from the same Google sign-in is not blocked by the old deletedAccounts marker");
   await call(again.user, "deleteOnlineData");
   ok((await allAuthUids()).length === 0, "no auth users left over");
 } catch (e) { ok(false, e.message); }
