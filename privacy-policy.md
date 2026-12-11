@@ -40,6 +40,10 @@ For online play we store:
 - **A notification token** for your device, so we can send you "your turn" and game-invite notifications.
 - **Basic technical logs** our server functions write to keep online play working and to catch errors or cheating.
 
+We use this data only to run online games, deliver your-turn and invite notifications, keep gem balances fair, and protect the service from cheating and abuse. We don't use it for advertising and we don't sell it.
+
+Don't put private information in your display name, because other players can see it.
+
 ## Friends and usernames
 
 If you choose to use Friends, you pick a **username** (3–16 letters, numbers, or underscores).
@@ -106,7 +110,7 @@ Data sent to and from Firebase and AdMob is encrypted in transit. No method of s
 
 **In the app:** go to **Settings → Delete my online data** (it's also in the online lobby). This permanently deletes your anonymous online account, display name, username, friend list, friend requests, blocks you've placed, invites, online gem balance, notification token, and your seat in any open rooms. You're also removed from other players' friend lists and requests.
 
-If you're in a game that's in progress, you leave it: you keep the gems you had at the table, and you're out of that game. The game goes on for the remaining players; if only one player is left, the game ends and the pot is settled. Your name may still appear on the results of games that already finished until those rooms are deleted, within 24 hours. Offline play and your offline gems are not affected.
+If you're in a game that's in progress, you leave it: you keep the gems you had at the table, and you're out of that game. The game goes on if two or more players are still in; if only one is left, the game ends and that player wins the pot. Your name may still appear on the results of games that already finished until those rooms are deleted, within 24 hours. Offline play and your offline gems are not affected.
 
 Two small things are kept briefly after you delete, for safety:
 
