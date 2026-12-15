@@ -6,7 +6,6 @@ import 'package:flutter/foundation.dart';
 import 'app_check.dart';
 import 'online_flags.dart';
 import 'online_errors.dart';
-import 'turn_push.dart';
 
 /// Lazily initialises Firebase and signs in anonymously.
 ///
@@ -19,6 +18,9 @@ class OnlineAuthService {
 
   bool _ready = false;
   String? lastError;
+
+  /// Firebase is initialised (no side effects, unlike [ensureFirebase]).
+  bool get isReady => _ready;
 
   Future<bool> ensureFirebase() async {
     if (_ready) return true;
@@ -79,17 +81,16 @@ class OnlineAuthService {
     return 'Player $tail';
   }
 
-  /// "Delete my online data": server deletes users/{uid}, gem ledger, and
-  /// removes the uid from rooms, then the Auth user itself. Local
-  /// SharedPreferences (offline bank) is untouched.
-  Future<bool> deleteOnlineData() async {
+  /// Server half of "Delete my online data": the `deleteOnlineData` callable
+  /// deletes users/{uid}, the gem ledger, #51 friends data, removes the uid
+  /// from rooms and finally deletes the Firebase Auth user itself (Admin SDK),
+  /// which also drops any linked Google identity. The device-side half (push
+  /// token, local sign-out, Google sign-out) is GoogleLinkService.deleteMyOnlineData.
+  Future<bool> deleteServerAccount() async {
     if (!await ensureFirebase()) return false;
-    final user = FirebaseAuth.instance.currentUser;
-    if (user == null) return true;
+    if (FirebaseAuth.instance.currentUser == null) return true;
     try {
       await FirebaseFunctions.instance.httpsCallable('deleteOnlineData').call();
-      await TurnPush.instance.forget();
-      await FirebaseAuth.instance.signOut();
       return true;
     } catch (e) {
       lastError = OnlineErrors.friendly(e, where: 'delete-data');
