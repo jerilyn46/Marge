@@ -22,6 +22,8 @@ plugins {
     id("com.android.application") version "9.1.0" apply false
     id("org.jetbrains.kotlin.android") version "2.4.0" apply false
     id("com.google.gms.google-services") version "4.4.2" apply false
+    // Crashlytics: mapping-file upload for release builds (docs/crashlytics.md).
+    id("com.google.firebase.crashlytics") version "3.0.8" apply false
 }
 
 include(":app")

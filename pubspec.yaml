@@ -51,6 +51,7 @@ dependencies:
   cloud_firestore: ^7.1.0
   cloud_functions: ^7.0.1
   firebase_messaging: ^17.0.1
+  firebase_crashlytics: ^6.1.0
 
 dev_dependencies:
   flutter_test:
