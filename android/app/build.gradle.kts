@@ -2,12 +2,32 @@ plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
+    // Crashlytics mapping upload (release only). Declared here so the
+    // firebaseCrashlytics {} build-type block below resolves; applied only
+    // when google-services.json is present (see below).
+    id("com.google.firebase.crashlytics") apply false
 }
 
 
 import java.util.Properties
 import java.io.FileInputStream
 import java.util.Base64
+
+import com.google.firebase.crashlytics.buildtools.gradle.CrashlyticsExtension
+
+// Firebase config is copied in for builds only (gitignored, never committed).
+val hasGoogleServices = file("google-services.json").exists()
+
+// Firebase: applied only when the real config exists, so builds without it
+// are unchanged. See docs/multiplayer-invite-mvp.md. Applied before the
+// android {} block so the build-type extensions (firebaseCrashlytics {})
+// exist. The Crashlytics Gradle plugin needs the Google Services plugin (it
+// reads the Firebase app id from its output), so both follow the same
+// condition.
+if (hasGoogleServices) {
+    apply(plugin = "com.google.gms.google-services")
+    apply(plugin = "com.google.firebase.crashlytics")
+}
 
 val keystoreProperties = Properties()
 val keystorePropertiesFile = rootProject.file("key.properties")
@@ -123,6 +143,18 @@ android {
             // and mapping.txt/usage.txt.
             isMinifyEnabled = false
             isShrinkResources = false
+            // Crashlytics: upload the R8 mapping file when one exists. With R8
+            // off there is no mapping.txt, so the upload task is skipped
+            // (nothing to deobfuscate). Dart is not obfuscated either (no
+            // --split-debug-info / --obfuscate), so no Dart symbol upload.
+            // nativeSymbolUploadEnabled stays off: it needs the NDK and would
+            // only cover engine .so crashes, not Dart errors.
+            // findByType: null (skipped) when google-services.json is absent
+            // and the Crashlytics plugin is not applied.
+            extensions.findByType(CrashlyticsExtension::class.java)?.apply {
+                mappingFileUploadEnabled = true
+                nativeSymbolUploadEnabled = false
+            }
             // proguardFiles(
             //     getDefaultProguardFile("proguard-android-optimize.txt"),
             //     "proguard-rules.pro",
@@ -194,8 +226,19 @@ dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
 }
 
-// Firebase: only applied when the real config exists, so builds without it
-// (current Production track) are unchanged. See docs/multiplayer-invite-mvp.md.
-if (file("google-services.json").exists()) {
-    apply(plugin = "com.google.gms.google-services")
+
+// Crashlytics 3.x ties uploadCrashlyticsMappingFileRelease to
+// minifyReleaseWithR8. Marge keeps R8 off (Flip 7 cold start), so that task
+// never exists and the upload would not run in a normal build. Hook it onto
+// the release packaging tasks instead, so every release APK/AAB tries the
+// upload. With no R8 mapping file the upload task reports NO-SOURCE and is
+// skipped; it does not fail the build. Once R8 is re-enabled it uploads the
+// real mapping.
+if (hasGoogleServices) {
+    val crashlyticsMappingUpload = "uploadCrashlyticsMappingFileRelease"
+    listOf("assembleRelease", "bundleRelease").forEach { taskName ->
+        tasks.matching { it.name == taskName }.configureEach {
+            finalizedBy(crashlyticsMappingUpload)
+        }
+    }
 }
