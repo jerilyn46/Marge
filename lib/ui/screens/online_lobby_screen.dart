@@ -4,11 +4,14 @@ import 'package:flutter/material.dart';
 
 import '../../online/auth_service.dart';
 import '../../online/delete_online_data.dart';
+import '../../online/friends_api.dart';
+import '../../online/online_flags.dart';
 import '../../online/online_errors.dart';
 import '../../online/room_models.dart';
 import '../../online/room_service.dart';
 import '../../online/turn_push.dart';
 import '../widgets/rejoin_banner.dart';
+import 'online_friends_screen.dart';
 import 'online_match_screen.dart';
 
 /// WIP: create or join an invite room by short code.
@@ -24,6 +27,7 @@ class OnlineLobbyScreen extends StatefulWidget {
     this.initialBots = 0,
     this.ante = 10,
     this.resumeRoomId,
+    this.acceptInviteId,
   });
 
   final String displayName;
@@ -39,6 +43,10 @@ class OnlineLobbyScreen extends StatefulWidget {
   /// "Rejoin your match": open this room directly (lobby view, or straight
   /// to the match screen if it is already playing).
   final String? resumeRoomId;
+
+  /// "JOIN" on a friend's invite toast: seat me from invites/{id} (friends
+  /// builds), then show that room like any other.
+  final String? acceptInviteId;
 
   @override
   State<OnlineLobbyScreen> createState() => _OnlineLobbyScreenState();
@@ -78,7 +86,15 @@ class _OnlineLobbyScreenState extends State<OnlineLobbyScreen> {
     // First time online: ask for notifications once (Android 13+) and
     // register for "Your turn" pushes. Denied → hint below, never re-asked.
     unawaited(TurnPush.instance.enableForOnline());
-    if (widget.resumeRoomId != null) {
+    if (widget.acceptInviteId != null) {
+      _run(
+        (_) => FirebaseFriendsApi().acceptInvite(
+          widget.acceptInviteId!,
+          displayName: _name,
+          clientGemClaim: widget.gemClaim,
+        ),
+      );
+    } else if (widget.resumeRoomId != null) {
       _resume(widget.resumeRoomId!);
     } else if (widget.autoCreate) {
       _create();
@@ -200,6 +216,24 @@ class _OnlineLobbyScreenState extends State<OnlineLobbyScreen> {
             ),
           ),
         const PushOffHint(),
+        if (kFriendsEnabled) ...[
+          OutlinedButton.icon(
+            key: const ValueKey('online-friends'),
+            onPressed: _uid == null
+                ? null
+                : () => Navigator.of(context).push<void>(
+                    MaterialPageRoute(
+                      builder: (_) => OnlineFriendsScreen(
+                        displayName: _name,
+                        gemClaim: widget.gemClaim,
+                      ),
+                    ),
+                  ),
+            icon: const Icon(Icons.people_alt_outlined),
+            label: const Text('FRIENDS'),
+          ),
+          const SizedBox(height: 12),
+        ],
         TextField(
           key: const ValueKey('online-display-name'),
           controller: _nameCtl,
@@ -227,17 +261,16 @@ class _OnlineLobbyScreenState extends State<OnlineLobbyScreen> {
           maxLength: 6,
           decoration: const InputDecoration(labelText: 'Room code'),
         ),
-        OutlinedButton(
-          onPressed: _rooms == null || _busy
-              ? null
-              : () => _run(
-                  (r) => r.joinByCode(
-                    _code.text,
-                    displayName: _name,
-                    clientGemClaim: widget.gemClaim,
-                  ),
-                ),
-          child: const Text('JOIN BY CODE'),
+        JoinByCodeButton(
+          code: _code,
+          enabled: _rooms != null && !_busy,
+          onJoin: (code) => _run(
+            (r) => r.joinByCode(
+              code,
+              displayName: _name,
+              clientGemClaim: widget.gemClaim,
+            ),
+          ),
         ),
         const SizedBox(height: 32),
         TextButton(
@@ -300,6 +333,27 @@ class _OnlineLobbyScreenState extends State<OnlineLobbyScreen> {
                 ),
                 subtitle: Text(s.kind.name),
               ),
+            if (kFriendsEnabled &&
+                room.status == RoomStatus.lobby &&
+                room.seats.any((s) => s.isOpen))
+              OutlinedButton.icon(
+                key: const ValueKey('lobby-invite-friend'),
+                onPressed: () => showModalBottomSheet<void>(
+                  context: context,
+                  isScrollControlled: true,
+                  builder: (_) => InviteFriendSheet(
+                    api: FirebaseFriendsApi(),
+                    uid: _uid!,
+                    roomId: room.id,
+                    seatedUids: {
+                      for (final s in room.seats)
+                        if (s.uid != null) s.uid!,
+                    },
+                  ),
+                ),
+                icon: const Icon(Icons.person_add_alt_1_outlined),
+                label: const Text('INVITE A FRIEND'),
+              ),
             if (room.status == RoomStatus.lobby && room.hostUid == _uid)
               ElevatedButton(
                 onPressed: _busy
@@ -340,4 +394,33 @@ class PushOffHint extends StatelessWidget {
           )
         : const SizedBox.shrink(),
   );
+}
+
+/// "JOIN BY CODE": disabled until a room code is typed (blank or spaces never
+/// reach the server). Passes the trimmed code.
+class JoinByCodeButton extends StatelessWidget {
+  const JoinByCodeButton({
+    super.key,
+    required this.code,
+    required this.enabled,
+    required this.onJoin,
+  });
+
+  final TextEditingController code;
+  final bool enabled;
+  final void Function(String code) onJoin;
+
+  @override
+  Widget build(BuildContext context) =>
+      ValueListenableBuilder<TextEditingValue>(
+        valueListenable: code,
+        builder: (context, v, _) {
+          final c = v.text.trim();
+          return OutlinedButton(
+            key: const ValueKey('lobby-join-by-code'),
+            onPressed: enabled && c.isNotEmpty ? () => onJoin(c) : null,
+            child: const Text('JOIN BY CODE'),
+          );
+        },
+      );
 }

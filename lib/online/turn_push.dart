@@ -25,6 +25,8 @@ class TurnPush {
 
   static const channelId = 'marge_online_turns';
   static const channelName = 'Your turn (online)';
+  static const inviteChannelId = 'marge_online_invites';
+  static const inviteChannelName = 'Game invites (online)';
   static const _kAsked = 'online_push_asked';
   static const _kToken = 'online_push_token';
 
@@ -108,6 +110,16 @@ class TurnPush {
           importance: Importance.high,
         ),
       );
+      if (kFriendsEnabled) {
+        await android?.createNotificationChannel(
+          const AndroidNotificationChannel(
+            inviteChannelId,
+            inviteChannelName,
+            description: 'When an online friend invites you to their table',
+            importance: Importance.high,
+          ),
+        );
+      }
     } catch (e) {
       debugPrint('marge-push[channel]: $e');
     }

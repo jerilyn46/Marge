@@ -1,7 +1,7 @@
 // Smoke test against local emulators only (project demo-marge). Run via: npm run smoke
 const P = process.env.PROJECT ?? "demo-marge";
-const AUTH = "http://127.0.0.1:9099", FN = `http://127.0.0.1:5001/${P}/us-central1`;
-const FS = `http://127.0.0.1:8080/v1/projects/${P}/databases/(default)/documents`;
+const AUTH = `http://127.0.0.1:${process.env.AUTH_PORT ?? 9099}`, FN = `http://127.0.0.1:${process.env.FN_PORT ?? 5001}/${P}/us-central1`;
+const FS = `http://127.0.0.1:${process.env.FS_PORT ?? 8080}/v1/projects/${P}/databases/(default)/documents`;
 let fails = 0;
 const ok = (c, msg) => { console.log(`${c ? "PASS" : "FAIL"} ${msg}`); if (!c) fails++; };
 async function anonU() {
@@ -45,6 +45,11 @@ try {
   ok(/^[A-Z2-9]{6}$/.test(code), `createRoom code ${code}`);
   ok((await call(g, "joinRoom", { code, displayName: "Guest", clientGemClaim: 300 })).roomId === roomId, "joinRoom guest");
   await call(c, "joinRoom", { code, displayName: "Carol", clientGemClaim: 200 });
+  for (const blank of ["", "   ", undefined]) {
+    let msg = "";
+    try { await call(c, "joinRoom", { code: blank, displayName: "Carol" }); } catch (e) { msg = e.message; }
+    ok(/not.found/i.test(msg) && !/internal/i.test(msg), `joinRoom with ${JSON.stringify(blank)} code → not-found, not internal (${msg.slice(0, 60)})`);
+  }
   let r = await room(roomId); r.id = roomId;
   ok(r.seats.filter((s) => s.kind === "bot").length === 1, "1 bot seat, open seats not auto-filled");
   for (const s of r.seats) if (s.uid) tokOf[s.uid] = { Host: h, Guest: g, Carol: c }[s.displayName];

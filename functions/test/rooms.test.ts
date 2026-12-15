@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { dropSeat, MatchState, newMatch, roll, SeatState, settlePot } from "../src/engine";
-import { ABANDONED_RETENTION_MS, FINISHED_RETENTION_MS, LEFT_NAME, scrubRoom, settleFinishedPot, sweepAction } from "../src/rooms";
+import { ABANDONED_RETENTION_MS, cleanRoomCode, FINISHED_RETENTION_MS, LEFT_NAME, scrubRoom, settleFinishedPot, sweepAction } from "../src/rooms";
 
 const human = (i: number, uid: string, name: string, bank: number): SeatState =>
   ({ index: i, kind: i === 0 ? "host" : "human", uid, displayName: name, bank, eliminated: false });
@@ -196,4 +196,12 @@ test("dropSeat records left + leftWith; a bust stays plain eliminated", async ()
   const plan = scrubRoom({ status: "playing", seats: m.seats.map((x) => ({ ...x })), memberUids: ["a", "b", "c"], match: m }, "c");
   const c = plan.match!.seats[2];
   assert.equal(c.left, true); assert.equal(c.leftWith, 0, "delete forfeits the bank: carried nothing out");
+});
+
+test("cleanRoomCode: blank/whitespace/junk → null (joinRoom answers not-found, not internal)", () => {
+  for (const bad of ["", "   ", "\t\n", undefined, null, 42, "AB/CD", "ab cd", "A".repeat(9), "ABC"]) {
+    assert.equal(cleanRoomCode(bad), null, JSON.stringify(bad));
+  }
+  assert.equal(cleanRoomCode(" abc234 "), "ABC234");
+  assert.equal(cleanRoomCode("ZZZZZZ"), "ZZZZZZ");
 });

@@ -6,24 +6,32 @@
 //   export GOOGLE_SERVICES_JSON=/home/box/secrets/marge-firebase/google-services.json
 //   node seat-bot.mjs --host                 # creates room, prints code, starts when a human joins
 //   node seat-bot.mjs --join ABC234          # joins the phone's room, waits for host to start
+//   node seat-bot.mjs --friend --username BoxTester [--add Jeri_46]
+//                                            # friends build: claims a username, optionally sends a
+//                                            # friend request, accepts incoming requests, then waits for
+//                                            # a friend invite and joins that room (acceptInvite)
 // Flags: --timeout-min 90  --leave-after-turns N  --name "Box Tester"  --claim 100
 //        --ante 10 --seats 2 --bots 0 (host only)  --pace 2000-4000 (ms between actions)
 //        --code-file /workspace/online-qa/seatbot-current-code.txt --keepalive-sec 300 (host only)
 //        --log-dir /workspace/online-qa  --linger-sec 30 (wait after the match before deleting its data)
+//        --emulator (local emulators, project demo-marge; no secrets needed)
+//        --username BoxTester --add NAME --accept-from NAME (friend only; default accepts any request)
 // Exit codes: 0 match finished · 2 lobby abandoned/room gone · 3 timeout · 4 left on purpose
 //             1 error · 130 Ctrl-C/SIGTERM (leaves the room + deletes its data first)
 import { mkdirSync, appendFileSync, writeFileSync, readFileSync } from "node:fs";
 import { initializeApp, deleteApp } from "firebase/app";
-import { getAuth, signInAnonymously } from "firebase/auth";
-import { getFunctions, httpsCallable } from "firebase/functions";
-import { getFirestore, doc, onSnapshot, getDocFromServer, terminate } from "firebase/firestore";
+import { getAuth, signInAnonymously, connectAuthEmulator } from "firebase/auth";
+import { getFunctions, httpsCallable, connectFunctionsEmulator } from "firebase/functions";
+import { getFirestore, doc, onSnapshot, getDocFromServer, terminate, collection, query, where, connectFirestoreEmulator } from "firebase/firestore";
 
 // ---------- args / config ----------
 const argv = process.argv.slice(2);
 const flag = (n) => argv.includes(n);
 const opt = (n, d) => { const i = argv.indexOf(n); return i >= 0 && argv[i + 1] !== undefined ? argv[i + 1] : d; };
-const MODE = flag("--host") ? "host" : flag("--join") ? "join" : null;
-if (!MODE) { console.error("usage: seat-bot.mjs --host | --join CODE [--timeout-min 90] [--leave-after-turns N]"); process.exit(1); }
+const MODE = flag("--host") ? "host" : flag("--join") ? "join" : flag("--friend") ? "friend" : null;
+if (!MODE) { console.error("usage: seat-bot.mjs --host | --join CODE | --friend --username NAME [--add NAME] [--timeout-min 90] [--leave-after-turns N]"); process.exit(1); }
+const USERNAME = opt("--username", "BoxTester");
+const ADD = opt("--add", null), ACCEPT_FROM = opt("--accept-from", null);
 const JOIN_CODE = MODE === "join" ? String(opt("--join", "")).toUpperCase() : null;
 const NAME = opt("--name", "Box Tester");
 const CLAIM = +opt("--claim", 100);
@@ -37,8 +45,10 @@ const REGION = process.env.REGION ?? "us-central1";
 const LINGER_MS = +opt("--linger-sec", 30) * 1000; // after match end, before deleteOnlineData
 const KEEPALIVE_MS = +opt("--keepalive-sec", 300) * 1000; // host lobby heartbeat (keepLobby)
 
+const EMULATOR = flag("--emulator");
 function loadConfig() {
   const e = process.env;
+  if (EMULATOR) return { apiKey: "fake-api-key", projectId: process.env.PROJECT ?? "demo-marge", appId: "1:1:web:1" };
   if (e.FIREBASE_WEB_CONFIG) return JSON.parse(readFileSync(e.FIREBASE_WEB_CONFIG, "utf8"));
   if (e.GOOGLE_SERVICES_JSON) {
     const g = JSON.parse(readFileSync(e.GOOGLE_SERVICES_JSON, "utf8"));
@@ -69,6 +79,11 @@ const CONFIG = loadConfig();
 const app = initializeApp(CONFIG, `seatbot-${process.pid}`);
 const auth = getAuth(app), fns = getFunctions(app, REGION);
 let db = getFirestore(app);
+if (EMULATOR) {
+  connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true });
+  connectFunctionsEmulator(fns, "127.0.0.1", 5001);
+  connectFirestoreEmulator(db, "127.0.0.1", 8080);
+}
 const call = async (name, data) => {
   try { const r = (await httpsCallable(fns, name)(data)).data; return r; }
   catch (e) { log(`CALLABLE ERROR ${name}(${JSON.stringify(data)}) -> ${errText(e)}`); throw e; }
@@ -127,7 +142,7 @@ async function refreshRoom(why) {
       log(`refresh (${why}): server read hung — rebuilding Firestore client`);
       const old = db; db = null;
       await Promise.race([terminate(old).catch(() => {}), new Promise((r) => setTimeout(r, 3_000))]);
-      db = getFirestore(app); subscribe();
+      db = getFirestore(app); if (EMULATOR) connectFirestoreEmulator(db, "127.0.0.1", 8080); subscribe();
       return await getDocFromServer(doc(db, "rooms", roomId));
     });
     const r = s.exists() ? { id: s.id, ...s.data() } : null;
@@ -249,6 +264,52 @@ async function reportEnd() {
   if (LINGER_MS > 0) { log(`lingering ${LINGER_MS / 1000}s so the other player can read the result before this seat's data is deleted`); await sleep(LINGER_MS); }
 }
 
+// ---------- friend mode ----------
+// Claim a username (adds 2 digits if taken), optionally request --add, accept
+// incoming requests, then wait for an invite and join through acceptInvite.
+async function friendFlow(until) {
+  let name = USERNAME;
+  for (let k = 0; ; k++) {
+    try { await call("claimUsername", { username: name, displayName: NAME }); break; }
+    catch (e) {
+      if (e?.code !== "functions/already-exists" || k >= 5) throw e;
+      name = `${USERNAME.slice(0, 14)}${Math.floor(10 + Math.random() * 90)}`;
+    }
+  }
+  log(`USERNAME: ${name} (search for this on the phone, or let --add send the request)`);
+  console.log(`\n   >>> FRIEND USERNAME: ${name} <<<\n`);
+  if (ADD) { const r = await call("sendFriendRequest", { username: ADD }); log(`friend request to ${ADD}: ${r.status}`); }
+  const accepted = new Set();
+  const offReq = onSnapshot(collection(db, "users", uid, "requests"), (q) => q.docs.forEach(async (d) => {
+    const r = d.data();
+    if (r.direction !== "in" || accepted.has(d.id)) return;
+    if (ACCEPT_FROM && r.username?.toLowerCase() !== ACCEPT_FROM.toLowerCase()) { log(`ignoring request from ${r.username}`); return; }
+    accepted.add(d.id);
+    try { await call("respondFriendRequest", { uid: d.id, accept: true }); log(`accepted friend request from ${r.username}`); } catch { /* logged */ }
+  }), (e) => log(`requests listener error -> ${errText(e)}`));
+  const offFriends = onSnapshot(collection(db, "users", uid, "friends"), (q) =>
+    log(`friends now: ${q.docs.map((d) => d.data().username).join(", ") || "(none)"}`), () => {});
+  log("waiting for a friend invite… (tap INVITE on the phone)");
+  try {
+    return await new Promise((resolve, reject) => {
+      let busy = false;
+      const off = onSnapshot(query(collection(db, "invites"), where("to", "==", uid)), async (q) => {
+        const live = q.docs.map((d) => ({ id: d.id, ...d.data() })).filter((i) => i.expiresAt?.toMillis() > Date.now());
+        if (!live.length || busy) return;
+        busy = true;
+        const inv = live[0];
+        log(`INVITE from ${inv.fromUsername} to room ${inv.roomCode}; accepting`);
+        try {
+          const r = await call("acceptInvite", { inviteId: inv.id, displayName: NAME, clientGemClaim: CLAIM });
+          off(); resolve({ roomId: r.roomId, code: inv.roomCode });
+        } catch { busy = false; }
+      }, (e) => { log(`invites listener error -> ${errText(e)}`); reject(e); });
+      const t = setInterval(() => { if (Date.now() > until) { clearInterval(t); off(); reject(new Error("no invite before timeout")); } }, 5000);
+      t.unref();
+    });
+  } finally { offReq(); offFriends(); }
+}
+
 // ---------- main ----------
 const deadline = Date.now() + TIMEOUT_MS;
 try {
@@ -260,6 +321,9 @@ try {
     writeFileSync(CODE_FILE, code + "\n");
     log(`ROOM CODE: ${code} (written to ${CODE_FILE}) room ${roomId}`);
     console.log(`\n   >>> ROOM CODE: ${code} <<<\n`);
+  } else if (MODE === "friend") {
+    ({ roomId, code } = await friendFlow(deadline));
+    log(`joined room ${roomId} (code ${code}) from a friend invite`);
   } else {
     ({ roomId } = await call("joinRoom", { code: JOIN_CODE, displayName: NAME, clientGemClaim: CLAIM }));
     code = JOIN_CODE;

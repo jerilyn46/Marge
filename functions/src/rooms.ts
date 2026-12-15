@@ -4,6 +4,16 @@
 import { dropSeat, MatchState, settlePot } from "./engine";
 
 export const LEFT_NAME = "Left player";
+
+/**
+ * Room code from client input: trimmed, upper-cased, letters/digits only,
+ * 4-8 chars (codes are 6). null for blank/whitespace or anything that isn't a
+ * code, so joinRoom answers not-found instead of crashing on doc("") (internal).
+ */
+export function cleanRoomCode(raw: unknown): string | null {
+  const c = (typeof raw === "string" ? raw : "").trim().toUpperCase();
+  return /^[A-Z0-9]{4,8}$/.test(c) ? c : null;
+}
 export const FINISHED_RETENTION_MS = 24 * 60 * 60_000; // results stay readable a day
 export const ABANDONED_RETENTION_MS = 60 * 60_000;
 
