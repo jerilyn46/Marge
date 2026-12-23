@@ -28,7 +28,7 @@ class _FriendsScreenState extends ConsumerState<FriendsScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Friends'),
+        title: const Text('Table guests'),
         backgroundColor: MargeColors.velvet,
       ),
       body: Container(

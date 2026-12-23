@@ -18,7 +18,7 @@ import 'online_lobby_screen.dart';
 
 /// Online friends (behind kFriendsEnabled): pick a username, find players,
 /// handle requests, and "Invite" a friend into your lobby. Not the offline
-/// "Friends" (named waiting chairs) on Home — that list is local only.
+/// "Table guests" (named waiting chairs) on Home — that list is local only.
 class OnlineFriendsScreen extends StatefulWidget {
   const OnlineFriendsScreen({
     super.key,

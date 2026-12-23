@@ -358,11 +358,13 @@ class _FriendsPeek extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // 0.1.48: "Table guests" (named waiting chairs, local only) so the Home
+    // chip is not confused with Online friends in the online lobby.
     final label = totalCount == 0
-        ? 'Friends'
+        ? 'Table guests'
         : seatedCount > 0
-        ? 'Friends · $seatedCount seated'
-        : 'Friends · $totalCount';
+        ? 'Table guests · $seatedCount seated'
+        : 'Table guests · $totalCount';
     return TextButton.icon(
       onPressed: onTap,
       icon: const Icon(Icons.people_alt_rounded, color: MargeColors.cream),
