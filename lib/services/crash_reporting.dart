@@ -4,6 +4,7 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_crashlytics/firebase_crashlytics.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// Crash reporting (Firebase Crashlytics, project marge-online).
 ///
@@ -27,9 +28,76 @@ class CrashReporting {
 
   static const bool _qaDartDefine = bool.fromEnvironment('MARGE_QA');
 
+  /// SharedPreferences key for the Settings "Send crash reports" toggle.
+  static const String sendCrashReportsKey = 'send_crash_reports_v1';
+
+  /// The player's "Send crash reports" choice (Settings). Default on.
+  /// Loaded from prefs before [runApp] (see main.dart) and read again by
+  /// [start], so the saved choice applies at startup.
+  static final ValueNotifier<bool> sendCrashReports = ValueNotifier<bool>(true);
+
+  /// Test hook: pretend a build is / is not debug. Null = [kDebugMode].
+  @visibleForTesting
+  static bool? debugModeOverride;
+
+  /// Test hook: receives the value passed to
+  /// setCrashlyticsCollectionEnabled, so tests can check the wiring
+  /// without Firebase.
+  @visibleForTesting
+  static Future<void> Function(bool enabled)? applyCollectionOverride;
+
+  static bool get _debugMode => debugModeOverride ?? kDebugMode;
+
   /// Collection is off in debug builds (developer noise) and on in
-  /// release/profile builds, including QA release builds.
-  static bool collectionEnabledFor({required bool debugMode}) => !debugMode;
+  /// release/profile builds, including QA release builds, unless the player
+  /// turned off "Send crash reports".
+  static bool collectionEnabledFor({
+    required bool debugMode,
+    bool userOptIn = true,
+  }) => !debugMode && userOptIn;
+
+  /// Reads the saved "Send crash reports" choice (default on). Never throws.
+  static Future<bool> loadSendCrashReportsPreference({
+    SharedPreferences? prefs,
+  }) async {
+    var value = true;
+    try {
+      final p = prefs ?? await SharedPreferences.getInstance();
+      value = p.getBool(sendCrashReportsKey) ?? true;
+    } catch (e) {
+      debugPrint('crash-reporting: preference load failed (default on): $e');
+    }
+    sendCrashReports.value = value;
+    return value;
+  }
+
+  /// Saves the "Send crash reports" choice and applies it to Crashlytics
+  /// right away (when Crashlytics is ready). Never throws.
+  static Future<void> setSendCrashReports(bool enabled) async {
+    sendCrashReports.value = enabled;
+    try {
+      final p = await SharedPreferences.getInstance();
+      await p.setBool(sendCrashReportsKey, enabled);
+    } catch (e) {
+      debugPrint('crash-reporting: preference save failed: $e');
+    }
+    if (_ready || applyCollectionOverride != null) {
+      await _applyCollection();
+    }
+  }
+
+  static Future<void> _applyCollection() async {
+    final enabled = collectionEnabledFor(
+      debugMode: _debugMode,
+      userOptIn: sendCrashReports.value,
+    );
+    final override = applyCollectionOverride;
+    if (override != null) {
+      await override(enabled);
+      return;
+    }
+    await FirebaseCrashlytics.instance.setCrashlyticsCollectionEnabled(enabled);
+  }
 
   /// Initialise Firebase (if needed) and wire the crash handlers.
   /// Never throws.
@@ -41,10 +109,10 @@ class CrashReporting {
         await Firebase.initializeApp();
       }
       final crashlytics = FirebaseCrashlytics.instance;
-      // Persists across runs, so set it explicitly every start.
-      await crashlytics.setCrashlyticsCollectionEnabled(
-        collectionEnabledFor(debugMode: kDebugMode),
-      );
+      // Persists across runs, so set it explicitly every start. Honours the
+      // saved "Send crash reports" choice (default on).
+      await loadSendCrashReportsPreference();
+      await _applyCollection();
 
       final previousOnError = FlutterError.onError;
       FlutterError.onError = (details) {
@@ -57,6 +125,8 @@ class CrashReporting {
         return true;
       };
       _ready = true;
+      // A toggle made while start() was running is applied now.
+      await _applyCollection();
       return true;
     } catch (e, st) {
       debugPrint('crash-reporting: init failed (reporting off): $e\n$st');

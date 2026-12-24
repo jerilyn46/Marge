@@ -66,6 +66,10 @@ Future<void> main() async {
   await RemoveAds.load();
   await RewardedQuota.load();
 
+  // "Send crash reports" choice, so Settings shows it right away and
+  // CrashReporting.start() (after the first frame) applies it.
+  await CrashReporting.loadSendCrashReportsPreference();
+
   final container = ProviderContainer();
 
   // Always paint UI first. Ads/UMP must never block or abort cold start.

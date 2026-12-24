@@ -153,6 +153,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ),
             if (kGoogleLinkEnabled) const GoogleAccountCard(),
             if (kOnlineInviteEnabled) const DeleteOnlineDataTile(),
+            const SendCrashReportsTile(),
             const CrashlyticsTestTile(),
             const SizedBox(height: 24),
             // Long-press the version for the dice-lock breadcrumbs (support).
@@ -331,6 +332,30 @@ class _CrashlyticsTestTileState extends State<CrashlyticsTestTile> {
           onTap: _crash,
         ),
       ],
+    );
+  }
+}
+
+/// Settings "Send crash reports" (Legal recommendation, 0.1.48). Default on.
+/// Saved across launches and applied to Crashlytics at startup.
+class SendCrashReportsTile extends StatelessWidget {
+  const SendCrashReportsTile({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: CrashReporting.sendCrashReports,
+      builder: (context, enabled, _) => SwitchListTile(
+        key: const ValueKey('settings-send-crash-reports'),
+        secondary: const Icon(Icons.bug_report_outlined),
+        title: const Text('Send crash reports'),
+        subtitle: const Text(
+          'Share crash details so problems can be fixed. On by default.',
+        ),
+        value: enabled,
+        activeThumbColor: MargeColors.gold,
+        onChanged: (v) => unawaited(CrashReporting.setSendCrashReports(v)),
+      ),
     );
   }
 }
